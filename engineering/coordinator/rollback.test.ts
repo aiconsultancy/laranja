@@ -262,6 +262,10 @@ const rehearse = Effect.fnUntraced(function* (
       expect((yield* run(who, "Rollback")).status).toBe(403);
     yield* configure({
       ...rules,
+      delegations: rules.delegations.map((row) => ({
+        ...row,
+        operation: rollback.operation,
+      })),
       policy: {
         ...rules.policy,
         members: [...rules.policy.members, { principal: agent, team: "ops" }],

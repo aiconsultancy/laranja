@@ -1,0 +1,164 @@
+import { expect, test } from "bun:test";
+
+import { Clock, Effect, Schema } from "effect";
+
+import { activate, drill, pause, publish } from "./approval-site-fixture.ts";
+import { Target } from "./delivery.ts";
+import { HistoryRow } from "./journal.ts";
+import { agent, observer, runner, scope } from "./signed-fixture.ts";
+import { applyOrigin, readOrigin } from "./static-origin.ts";
+
+test.each([false, true])(
+  "direct service rollback survives restart (replace operator %s)",
+  (replace) =>
+    drill((site, host) =>
+      Effect.gen(function* () {
+        const approver = "service:review.access";
+        const successor = "service:recovery.access";
+        const expires = (yield* Clock.currentTimeMillis) + 600_000;
+        const { staffed, configure, candidate, applied, state } = site;
+        const rules = {
+          ...staffed,
+          policy: {
+            ...staffed.policy,
+            verifiers: [approver],
+            members: [
+              { principal: agent, team: "ops" },
+              { principal: successor, team: "ops" },
+              { principal: approver, team: "build" },
+            ],
+          },
+          delegations: [],
+          expiries: [agent, successor, approver, runner, observer].map(
+            (principal) => ({ principal, expires }),
+          ),
+        };
+        yield* publish(site, host);
+        yield* host.restartWithOrigin;
+        expect(
+          yield* applyOrigin(yield* host.origin, null, applied, Effect.void),
+        ).toBe("applied");
+        yield* configure(rules);
+        for (const instruction of [
+          { ...site.importOrder, original: state, expected: state },
+          pause,
+          activate,
+        ]) {
+          const pin = yield* Schema.encodeEffect(
+            Schema.fromJsonString(Schema.Unknown),
+          )({
+            operator: agent,
+            approval: { requester: agent, approver },
+            instruction,
+            target: applied,
+          }).pipe(Effect.flatMap(site.stageText));
+          expect((yield* site.approve(pin, approver)).status).toBe(200);
+          expect((yield* site.submit(agent, pin)).status).toBe(200);
+        }
+        const plan = site.earlier.plan;
+        if (!plan.evidence)
+          return yield* Effect.die("Missing retained evidence");
+        const rollback = yield* Schema.decodeEffect(Target)({
+          ...candidate.target,
+          plan: { ...plan, id: plan.evidence },
+        });
+        const restored = yield* Schema.decodeEffect(Target)({
+          ...rollback,
+          generation: rollback.generation + 1,
+        });
+        const send = (
+          who: string,
+          action: "Rollback" | "Deliver" | "Observe",
+        ) =>
+          candidate.post(
+            who,
+            { action, target: action === "Observe" ? restored : rollback },
+            scope,
+            "3",
+          );
+        for (const who of [approver, observer, runner])
+          expect((yield* send(who, "Rollback")).status).toBe(403);
+        const accepted = yield* send(agent, "Rollback");
+        expect(accepted.status).toBe(200);
+        expect(yield* Effect.promise(() => accepted.json())).toMatchObject({
+          actor: agent,
+          result: "executing",
+        });
+        yield* host.restartWithOrigin;
+        if (replace) {
+          const nominated = {
+            ...rules,
+            rollbackRecovery: { target: restored, successor, expires },
+          };
+          const resume = candidate.recovery(
+            successor,
+            "ResumeRollback",
+            restored,
+            "3",
+          );
+          yield* configure(nominated);
+          expect((yield* resume).status).toBe(403);
+          yield* configure({ ...nominated, revoked: [agent] });
+          expect((yield* send(agent, "Deliver")).status).toBe(403);
+          expect((yield* resume).status).toBe(200);
+          yield* host.restartWithOrigin;
+          expect((yield* resume).status).toBe(200);
+        } else {
+          expect((yield* send(successor, "Deliver")).status).toBe(409);
+          expect((yield* send(agent, "Deliver")).status).toBe(200);
+        }
+        expect(yield* readOrigin(yield* host.origin, scope)).toEqual(restored);
+        expect(
+          (yield* candidate.recovery(successor, "Reconcile", restored, "3"))
+            .status,
+        ).toBe(200);
+        const observe = Effect.fnUntraced(function* (who: string) {
+          yield* site.put(scope + "/observation", {
+            observer: who,
+            target: restored,
+            healthy: true,
+            observedAt: yield* Clock.currentTimeMillis,
+          });
+          return (yield* send(who, "Observe")).status;
+        });
+        if (!replace) {
+          yield* configure({
+            ...rules,
+            observer: successor,
+            policy: {
+              ...rules.policy,
+              members: rules.policy.members.filter(
+                (row) => row.principal !== successor,
+              ),
+            },
+          });
+          expect(yield* observe(successor)).toBe(409);
+          yield* configure(rules);
+        }
+        expect(yield* observe(observer)).toBe(200);
+        yield* host.restartWithOrigin;
+        for (const action of ["Rebuild", "History"] as const) {
+          const response = yield* candidate.recovery(
+            successor,
+            action,
+            restored,
+            "3",
+          );
+          expect(response.status).toBe(200);
+          const rows = yield* Schema.decodeUnknownEffect(
+            Schema.Array(HistoryRow),
+          )(yield* Effect.promise(() => response.json()));
+          expect(rows.at(-2)).toMatchObject({
+            actor: agent,
+            delegator: null,
+            result: "executing",
+          });
+          expect(rows.at(-1)).toMatchObject({
+            actor: observer,
+            result: "verified",
+          });
+        }
+      }),
+    ),
+  30000,
+);

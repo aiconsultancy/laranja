@@ -360,7 +360,7 @@ test("an operation nomination precludes direct handover across generations and p
       action,
       target: next.value,
       principal: agent,
-      handover: true,
+      direct: true,
     } satisfies GrantFact["required"];
     const direct = { ...interval, required };
     expect(compatibleGrants([direct])).toBe(true);

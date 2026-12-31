@@ -53,7 +53,6 @@ export const resumeRollback = Effect.fn("coordinator.resumeRollback")(
     if (
       action !== "Rollback" ||
       scope !== ctx.id.name ||
-      !principal.startsWith("user:") ||
       authority.delegation ||
       nomination?.successor !== principal ||
       !sameTarget(nomination.target, target)
@@ -73,7 +72,6 @@ export const resumeRollback = Effect.fn("coordinator.resumeRollback")(
       entry?.input.action._tag !== "Rollback" ||
       entry.input.actor !== state.executor ||
       entry.authority.delegation ||
-      !state.executor.startsWith("user:") ||
       state.executor === principal
     )
       return deny(409);

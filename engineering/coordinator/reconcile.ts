@@ -27,6 +27,7 @@ import {
   checkWriter,
   type TrustedBindings,
 } from "./migration.ts";
+import { directRole } from "./permissions.ts";
 import { confirmed, execution } from "./worker.ts";
 
 const sameTarget = Schema.toEquivalence(Target);
@@ -75,7 +76,7 @@ export const reconcile = Effect.fnUntraced(function* (
   if (
     action !== "Cancel" ||
     scope !== ctx.id.name ||
-    !principal.startsWith("user:") ||
+    !directRole(session.rules, session.principal, target) ||
     authority.delegation
   )
     return deny();

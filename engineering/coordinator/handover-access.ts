@@ -5,7 +5,7 @@ import { authorize, current, deny, pinnedControl } from "./authority.ts";
 import { Scope } from "./environment.ts";
 import { OrderDigest } from "./handover-order.ts";
 import { type ApprovedOrder, Order } from "./handover-records.ts";
-import { grant, directHandover, type Rules } from "./permissions.ts";
+import { grant, directRole, type Rules } from "./permissions.ts";
 import { sha256 } from "./proof.ts";
 
 export interface OrderBindings {
@@ -63,8 +63,8 @@ export const checkedOrder = Effect.fnUntraced(function* (
   const nominee = party === "approver" ? approval?.approver : operator;
   if (
     session.principal !== nominee ||
-    !directHandover(session.rules, operator, target) ||
-    !directHandover(session.rules, session.principal, target)
+    !directRole(session.rules, operator, target) ||
+    !directRole(session.rules, session.principal, target)
   )
     return yield* Effect.fail(deny());
   if (digest !== (yield* sha256(record.bytes).pipe(Effect.mapError(conflict))))
@@ -118,7 +118,7 @@ export function partiesGranted(
   const request = grant(rules, requester, "Request", target, now);
   return (
     independentParties(order) &&
-    directHandover(rules, approver, target) &&
+    directRole(rules, approver, target) &&
     request !== undefined &&
     !request.delegation &&
     grant(rules, approver, "Approve", target, now) !== undefined

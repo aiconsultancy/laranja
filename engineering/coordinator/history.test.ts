@@ -28,7 +28,7 @@ const rows = Effect.fnUntraced(function* (response: Response) {
 });
 
 test(
-  "history and reconstruction require a current human admin and the exact journalled target",
+  "history and reconstruction require a current direct admin and the exact journalled target",
   () =>
     Effect.runPromise(
       Effect.gen(function* () {

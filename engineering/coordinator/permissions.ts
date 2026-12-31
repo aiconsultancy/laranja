@@ -98,9 +98,9 @@ function matchesProject(
   );
 }
 
-// A handover is always direct. A nomination still reserves that agent
-// for the operation when the target generation changes.
-export function directHandover(
+// A nomination reserves the agent for the operation and precludes
+// direct authority even when the target generation changes.
+export function directRole(
   rules: typeof Rules.Type,
   principal: typeof Principal.Type,
   target: typeof Target.Type,
@@ -161,8 +161,7 @@ export function grant(
     action === "Rollback" ||
     (action === "Deliver" && isRollback(target.plan))
   ) {
-    if (!matchesProject(policy, target)) return;
-    return principal.startsWith("user:") &&
+    return directRole(rules, principal, target) &&
       !isRunner &&
       !isObserver &&
       grants.some(admin)
@@ -225,7 +224,7 @@ export function grant(
 // historical verifier, not an approver under the rollback policy.
 type Actor = typeof Principal.Type;
 export type RequiredGrant = {
-  readonly handover?: true;
+  readonly direct?: true;
   readonly principal: Actor;
   readonly target: typeof Target.Type;
 } & (
@@ -248,8 +247,7 @@ export function possibleGrant(
   through: number,
 ) {
   const { principal, target, action } = required;
-  if (required.handover && !directHandover(rules, principal, target))
-    return false;
+  if (required.direct && !directRole(rules, principal, target)) return false;
   let at = from;
   if (action === "Rollback" && required.replacing) {
     const { actor, reserved } = required.replacing;
@@ -343,7 +341,7 @@ export function compatibleGrants(facts: readonly GrantFact[]) {
     if (
       facts.some(
         ({ required }) =>
-          required.handover &&
+          required.direct &&
           required.principal === nomination.agent &&
           required.target.operation === nomination.operation,
       )

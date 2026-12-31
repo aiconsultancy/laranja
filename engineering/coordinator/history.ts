@@ -5,6 +5,7 @@ import { current, deny, type Session } from "./authority.ts";
 import { Environment } from "./environment.ts";
 import { HistoryRow, records, started } from "./journal.ts";
 import type { TrustedBindings } from "./migration.ts";
+import { directRole } from "./permissions.ts";
 import { readHistory, rebuild } from "./projection.ts";
 
 const sameRows = Schema.toEquivalence(Schema.Array(HistoryRow));
@@ -21,7 +22,7 @@ export const history = Effect.fn("history")(function* (
   if (
     scope !== ctx.id.name ||
     session.intent.action !== "Cancel" ||
-    !session.principal.startsWith("user:") ||
+    !directRole(session.rules, session.principal, target) ||
     session.authority.delegation !== undefined
   )
     return deny();
