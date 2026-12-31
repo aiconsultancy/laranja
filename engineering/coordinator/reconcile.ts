@@ -21,7 +21,7 @@ import {
   rollbackRecovery,
   started,
 } from "./journal.ts";
-import { recoveryRole } from "./permissions.ts";
+import { directOperator } from "./permissions.ts";
 import { afterPredecessor, switchJournal } from "./timeline.ts";
 import { confirmed, execution } from "./worker.ts";
 import { checkWriter, type TrustedBindings } from "./writer.ts";
@@ -71,7 +71,7 @@ export const reconcile = Effect.fnUntraced(function* (
   if (
     action !== "Cancel" ||
     scope !== ctx.id.name ||
-    !recoveryRole(session.rules, session.principal, target) ||
+    !directOperator(session.rules, session.principal, target) ||
     authority.delegation
   )
     return deny();

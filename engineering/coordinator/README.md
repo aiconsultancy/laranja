@@ -243,7 +243,7 @@ Remove the route and the temporary Worker afterwards.
 
 People and services use the same signed commands under their own identities.
 Check direct production Admin grants before upgrading. Project-bound service admins
-gain rollback, reconciliation and history access. An operation delegation
+gain rollback, reconciliation, history and platform update access. An operation delegation
 precludes direct recovery by that agent even if the generation changes.
 The runner and observer cannot act as admins. Keep the observer separate
 from the initiating, replacement and reconciling operators across rotations.
@@ -347,7 +347,7 @@ Open `/p/environment`, run `laranja environment get --json` or call `get_environ
 
 Run `bun test platform.test.ts rollback.test.ts` here. The test observes the selected static site, checks a separately reviewed Worker plan through the gateway and requests the matching runner from the same environment. It rejects a moved selection, drifted plan and superseded offer. Recovery independently verifies the bytes served through the gateway after rollback. The platform records use synthetic Cloudflare and supervisor data.
 
-Follow the [private platform evidence procedure](../../docs/platform-evidence.md). A coordinated installation uses `POST /p/platform` to check the gateway plan and the existing runner controls to request the paired CLI. Both checks use the private `/_platform` route. The decision depends on the signed release journal, active participants, current selection, installation, exact pair and fresh observation. The caller cannot supply those records. The independent updater still performs the provider mutation and checks deployment history. The supervisor owns local restoration. A successful preflight cannot establish either outcome or cancel a write that is already in flight.
+Follow the [private platform evidence procedure](../../docs/platform-evidence.md). A coordinated installation uses `POST /p/platform` to check the gateway plan and the existing runner controls to request the paired CLI. Both checks use the private `/_platform` route. They accept a person or service with direct production Admin, under the rules for [independent rollback](#independent-static-rollback). The decision depends on the signed release journal, active participants, current selection, installation, exact pair and fresh observation. The caller cannot supply those records. The independent updater still performs the provider mutation and checks deployment history. The supervisor owns local restoration. A successful preflight cannot establish either outcome or cancel a write that is already in flight.
 
 Dashboard, CLI and MCP show the redacted platform result inside the environment view only while its evidence matches the release and live runner state. Use the independent operator path to reconcile missing evidence. These checks do not install the coordinator, manage CONTROL credentials or activate a site.
 

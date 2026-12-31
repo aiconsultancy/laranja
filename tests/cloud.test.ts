@@ -2520,7 +2520,7 @@ const coordinatedBindings = [
   },
 ];
 
-test("coordinated gateway preflight binds approval, origin and scope and isolates human and provider credentials", () =>
+test("coordinated gateway preflight binds approval, origin and scope and isolates Access and provider credentials", () =>
   Effect.runPromise(
     Effect.gen(function* () {
       const digest = approval.make(sha("operator-approved plan"));
@@ -2555,6 +2555,7 @@ test("coordinated gateway preflight binds approval, origin and scope and isolate
       });
       const legacy = yield* Schema.decodeUnknownEffect(GatewayBundle)(raw);
       const accessRequests: string[] = [];
+      const accessHeaders: (string | null)[][] = [];
       const providerRequests: string[] = [];
       let reply: () => Response = () => Response.json(command);
       const mock = Object.assign(
@@ -2564,6 +2565,8 @@ test("coordinated gateway preflight binds approval, origin and scope and isolate
           if (url.host === "api.cloudflare.com") {
             expect(headers.get("authorization")).toBe("Bearer fixture");
             expect(headers.has("cookie")).toBe(false);
+            expect(headers.has("cf-access-client-id")).toBe(false);
+            expect(headers.has("cf-access-client-secret")).toBe(false);
             expect(init?.method).toBe("GET");
             providerRequests.push(url.pathname);
             const result = url.pathname.endsWith("/deployments")
@@ -2587,7 +2590,11 @@ test("coordinated gateway preflight binds approval, origin and scope and isolate
           expect(url.href).toBe(gatewayOrigin + "/p/platform");
           expect(init?.method).toBe("POST");
           expect(init?.redirect).toBe("error");
-          expect(headers.get("cookie")).toBe("CF_Authorization=" + owner);
+          accessHeaders.push(
+            ["cookie", "cf-access-client-id", "cf-access-client-secret"].map(
+              (name) => headers.get(name),
+            ),
+          );
           expect(headers.has("authorization")).toBe(false);
           expect(headers.get("X-Laranja-Command")).toBe("1");
           accessRequests.push(await new Response(init?.body).text());
@@ -2603,13 +2610,11 @@ test("coordinated gateway preflight binds approval, origin and scope and isolate
         Effect.provideService(FetchHttpClient.Fetch, mock),
       );
       yield* gatewayPreflight(legacy, digest).pipe(Effect.provide(session({})));
-      for (const creds of [
-        {},
-        {
-          LARANJA_CLIENT_ID: "machine.access",
-          LARANJA_CLIENT_SECRET: "fixture",
-        },
-      ]) {
+      const machine = {
+        LARANJA_CLIENT_ID: "machine.access",
+        LARANJA_CLIENT_SECRET: "fixture",
+      };
+      for (const creds of [{}, { ...machine, LARANJA_ACCESS_JWT: owner }]) {
         expect(
           (yield* Effect.flip(check.pipe(Effect.provide(session(creds)))))
             .phase,
@@ -2617,13 +2622,20 @@ test("coordinated gateway preflight binds approval, origin and scope and isolate
       }
       expect(accessRequests).toHaveLength(0);
       const human = session({ LARANJA_ACCESS_JWT: owner });
-      yield* selfUpdate(["status-self"]).pipe(
-        Effect.provide(human),
-        Effect.provideService(FetchHttpClient.Fetch, mock),
-      );
-      expect(providerRequests).toHaveLength(2);
-      const verify = check.pipe(Effect.provide(human));
+      const agent = session(machine);
+      for (const operator of [human, agent])
+        yield* selfUpdate(["status-self"]).pipe(
+          Effect.provide(operator),
+          Effect.provideService(FetchHttpClient.Fetch, mock),
+        );
+      expect(providerRequests).toHaveLength(4);
+      yield* check.pipe(Effect.provide(human));
+      const verify = check.pipe(Effect.provide(agent));
       yield* verify;
+      expect(accessHeaders).toEqual([
+        ["CF_Authorization=" + owner, null, null],
+        [null, "machine.access", "fixture"],
+      ]);
       const rejected = [
         () => new Response(null, { status: 403 }),
         () => new Response(null, { status: 409 }),
@@ -2645,7 +2657,7 @@ test("coordinated gateway preflight binds approval, origin and scope and isolate
         Schema.fromJsonString(Schema.Unknown),
       )(command);
       expect(accessRequests).toEqual(
-        Array<string>(rejected.length + 1).fill(encoded),
+        Array<string>(rejected.length + 2).fill(encoded),
       );
     }),
   ));

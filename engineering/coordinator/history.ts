@@ -4,7 +4,7 @@ import { Effect, Schema } from "effect";
 import { current, deny, type Session } from "./authority.ts";
 import { Environment } from "./environment.ts";
 import { HistoryRow, records, started } from "./journal.ts";
-import { recoveryRole } from "./permissions.ts";
+import { directOperator } from "./permissions.ts";
 import { readHistory, rebuild } from "./projection.ts";
 import type { TrustedBindings } from "./writer.ts";
 
@@ -22,7 +22,7 @@ export const history = Effect.fn("history")(function* (
   if (
     scope !== ctx.id.name ||
     session.intent.action !== "Cancel" ||
-    !recoveryRole(session.rules, session.principal, target) ||
+    !directOperator(session.rules, session.principal, target) ||
     session.authority.delegation !== undefined
   )
     return deny();
