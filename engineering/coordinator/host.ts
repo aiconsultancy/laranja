@@ -21,12 +21,7 @@ import { Target } from "./delivery.ts";
 import { canPrepareDelivery } from "./desired.ts";
 import { Change, Environment, inFlight, rollbackPlan } from "./environment.ts";
 import { history } from "./history.ts";
-import {
-  recoveryHoldKey,
-  rollbackRecovery,
-  started,
-  startedEmpty,
-} from "./journal.ts";
+import { recoveryHoldKey, rollbackRecovery, started } from "./journal.ts";
 import { platformPreflight } from "./platform.ts";
 import { reconcile } from "./reconcile.ts";
 import { resumeRollback } from "./rollback-recovery.ts";
@@ -38,7 +33,12 @@ import {
   validApplied,
 } from "./view.ts";
 import { confirmed, decide, deliver, execution, seed } from "./worker.ts";
-import { canSeed, checkWriter, type TrustedBindings } from "./writer.ts";
+import {
+  canSeed,
+  checkWriter,
+  ownsStorage,
+  type TrustedBindings,
+} from "./writer.ts";
 
 const sameTarget = Schema.toEquivalence(Schema.NullOr(Target));
 const samePlan = Schema.toEquivalence(Target.fields.plan);
@@ -439,16 +439,16 @@ const execute = Effect.fnUntraced(function* (
   const { storage } = ctx;
   const { kv } = storage;
   const saved = kv.get("state");
+  // A denied writer or damaged installation must leave storage unchanged.
+  if (!ownsStorage(kv)) return deny(409);
   if (saved === undefined) {
-    // A denied writer or damaged installation must leave storage empty.
-    if (intent.action !== "Request" || !canSeed(kv)) return deny(409);
+    if (intent.action !== "Request") return deny(409);
   } else {
     if (
       !Schema.is(Environment.definition.state)(saved) ||
       saved.staticScope !== scope
     )
       return deny(500);
-    if (!startedEmpty(kv)) return deny(409);
     const prior = replay(kv, session);
     if (prior) {
       yield* current(bindings.CONTROL, session);

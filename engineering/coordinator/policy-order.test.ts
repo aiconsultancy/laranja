@@ -118,6 +118,30 @@ test.each([
     false,
   ],
   [
+    "a refresh before a later cancellation under its own version",
+    [
+      settled,
+      {
+        ...open([], use("v1", 20, 25)),
+        cancellations: [use("v1", 40, 45)],
+      },
+    ],
+    use("v2", 50),
+    true,
+  ],
+  [
+    "a refresh before a later cancellation under another version",
+    [
+      settled,
+      {
+        ...open([], use("v3", 20, 25)),
+        cancellations: [use("v2", 40, 45)],
+      },
+    ],
+    use("v4", 50),
+    true,
+  ],
+  [
     "a decision that expired before the previous observation",
     [settled, span([use("v2", 0, 9)], 100, { dispatched: false })],
     use("v2", 50),

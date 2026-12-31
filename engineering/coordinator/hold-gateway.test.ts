@@ -42,7 +42,7 @@ export type GatewayContract = [
   IncidentOnly<typeof GatewayEvidencePin.Type>,
 ];
 
-test("the held application must have started empty", () => {
+test("only the empty first release counts as an empty start", () => {
   const values = new Map<string, unknown>([["original", initialState]]);
   expect(startedEmpty(values)).toBe(true);
   values.set("original", {

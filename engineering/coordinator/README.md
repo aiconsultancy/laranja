@@ -71,7 +71,7 @@ Run `bun test ./incident-escalation*.test.ts` here. The trusted operator retains
 
 The [private reminder](incident-escalation.ts) checks the authenticated incident, aggregate state, execution receipt with its recorded authority, applied target and time, hold, policy version and canonical controls. Decode the original UTF-8 bytes with `fatal: true` and `ignoreBOM: true` to preserve any leading byte order mark for rejection. At delivery, recheck the nomination, the grants of all three participants and the absence of a decision. The backup must be a different human from the operator and primary approver, with production Admin access through the nominated team. Group repeated polls by the reminder ID. Supply the retained nomination, source target and policy history independently of the current controls on every poll, including after restart. Never reissue different deadlines for the same hold and backup. Treat a repeated ID with changed content as a conflict. Acknowledging the ordinary incident leaves the approval pending. Always use the independent approval channel for the decision.
 
-This rehearsal handles the first acknowledged promotion or rollback from a retained live release while observation is pending. Rebuild the aggregate from the ordered journal, including earlier cancelled reservations. Recheck the executor and any takeover against that history. Later generations, reconciled switches and every settled state require independent inspection. Keep the hold in place.
+This rehearsal handles the first acknowledged promotion or rollback from a retained live release while observation is pending. No installed environment starts that way, so rework it to replay from an empty start before connecting it to one. Rebuild the aggregate from the ordered journal, including earlier cancelled reservations. Recheck the executor and any takeover against that history. Later generations, reconciled switches and every settled state require independent inspection. Keep the hold in place.
 
 The trusted host must independently verify the starting pointer, source target, writer gate and journal integrity. Retain the exact versioned rules and actual time of each check independently of the current assignment. Supply `history` in chronological order.
 
@@ -216,8 +216,10 @@ To replace an existing site:
    and content from outside.
 4. Keep the old gateway and its bucket unchanged. Moving the route back is the
    only recovery path, because a first release has no predecessor to roll back to.
-5. Retire the old gateway after the new environment has a second observed release
-   and a rollback has been proven.
+5. Retire the old gateway once the new environment has proven a rollback and then
+   observed another release. A rollback uses up the retained release, so only the
+   later release gives it a target of its own again. Keep the old bucket's
+   `outcomes/` records.
 
 Run `bun test trusted.test.ts selected.test.ts writer-admission.test.ts` here.
 

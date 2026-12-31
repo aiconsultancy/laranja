@@ -60,7 +60,7 @@ bun test tests/cloud.test.ts -t 'offline rollback'
 (cd engineering/coordinator && bun test trusted.test.ts writer-admission.test.ts)
 ~~~
 
-[Start an environment](../engineering/coordinator/README.md#start-an-environment) in a disposable installation. Before moving live traffic, prove the actual binding inventory, independent observation, provider reconciliation and traffic recovery. Keep the previous installation until the replacement has [served live traffic and proven its own rollback](architecture.md#migration-and-change-control).
+[Start an environment](../engineering/coordinator/README.md#start-an-environment) in a disposable installation. Before moving live traffic, prove the actual binding inventory, independent observation, provider reconciliation and traffic recovery. Keep the previous installation until the replacement has [proven its own rollback and observed another release since](architecture.md#migration-and-change-control).
 
 ## Check serving during recovery
 

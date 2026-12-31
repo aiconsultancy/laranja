@@ -17,6 +17,7 @@ const Fault = Schema.fromJsonString(
     "drop-pending",
     "replace-pending",
     "publish-gateway",
+    "unreadable-writer",
     "publish-after-provider",
     "switch-after-manifest",
     "occupy-during-proof",
@@ -32,6 +33,7 @@ const Fault = Schema.fromJsonString(
 // - "drop-pending" and "replace-pending" disturb dispatch intent during provider readback.
 // - "switch-after-manifest" advances the synthetic provider before the pointer write.
 // - "publish-gateway" writes a gateway-owned release during candidate or retained proof reads.
+// - "unreadable-writer" fails the read that looks for a gateway-owned release.
 // - "occupy-during-proof" inserts a conflicting manifest during those reads.
 // - "*-on-selection" changes policy or writer ownership at the final preflight lookup.
 // - "*-after-provider" changes ownership or policy after a successful switch
@@ -40,7 +42,6 @@ const Fault = Schema.fromJsonString(
 // GET returns the object's whole storage so a test can prove what a command
 // left unchanged.
 export class TrustedHost extends Host {
-  private providerReads = 0;
   constructor(
     ctx: DurableObjectState,
     bindings: Omit<TrustedBindings, "PROVIDER"> & {
@@ -114,7 +115,10 @@ export class TrustedHost extends Host {
     });
     let armed = false;
     const writerRead = Effect.gen(function* () {
-      if ((yield* fault) !== "replace-on-writer") return;
+      const active = yield* fault;
+      if (active === "unreadable-writer")
+        return yield* Effect.die("unreadable STORE");
+      if (active !== "replace-on-writer") return;
       armed = !armed;
       if (!armed) yield* replaceRules;
     });
@@ -189,7 +193,6 @@ export class TrustedHost extends Host {
           provider.read(scope).pipe(
             Effect.tap(({ target }) =>
               Effect.map(fault, (name) => {
-                this.providerReads++;
                 disturb(name, target);
               }),
             ),
@@ -203,7 +206,6 @@ export class TrustedHost extends Host {
   // check, or only once dispatch intent has been persisted.
   protected override signedResponse(request: Request) {
     const response = super.signedResponse(request);
-    const reads = () => this.providerReads;
     const { CONTROL } = this.bindings;
     const { kv } = this.ctx.storage;
     const key = this.ctx.id.name + "/fixture-time";
@@ -213,30 +215,18 @@ export class TrustedHost extends Host {
       const { at, phase } = yield* Schema.decodeUnknownEffect(
         Schema.Struct({
           at: Schema.Natural,
-          phase: Schema.Literals([
-            "command",
-            "commit",
-            "second",
-            "pending",
-            "after-provider",
-          ]),
+          phase: Schema.Literals(["command", "commit", "second", "pending"]),
         }),
       )(yield* Effect.promise(() => row.json())).pipe(Effect.orDie);
       yield* Effect.promise(() => CONTROL.delete(key));
       const clock = yield* Clock.Clock;
       let first = phase === "second";
-      const initial = reads();
       return yield* response.pipe(
         Effect.provideService(Clock.Clock, {
           currentTimeMillis: Effect.suspend(() =>
-            phase === "command" ||
-            (phase === "after-provider" && reads() !== initial)
-              ? Effect.succeed(at)
-              : clock.currentTimeMillis,
+            phase === "command" ? Effect.succeed(at) : clock.currentTimeMillis,
           ),
           currentTimeMillisUnsafe: () => {
-            if (phase === "after-provider")
-              return reads() === initial ? clock.currentTimeMillisUnsafe() : at;
             if (phase === "pending" && kv.get("pending") === undefined)
               return clock.currentTimeMillisUnsafe();
             if (!first) return at;

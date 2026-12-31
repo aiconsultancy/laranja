@@ -585,7 +585,7 @@ function rollbackWindow(
     if (phase.state._tag === "recovering") {
       // A failed rollback is followed by recovery to live. A retry of
       // the same evidence must agree exactly. If we had two slots,
-      // only Import or the immediately preceding promotion made them.
+      // only the start or the immediately preceding promotion made them.
       const next = executionEntry(kv, phase.state)?.input.action;
       if (
         next?._tag !== "Rollback" ||

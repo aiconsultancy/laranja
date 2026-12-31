@@ -115,7 +115,7 @@ LAR-2 groups v1. LAR-3 established the earlier model and local tests. It does no
 
 ## Migration and change control
 
-Laranja is greenfield. Replace a component by starting the new one clean and moving traffic to it once it is verified. Do not build importers, handover protocols or compatibility paths for the earlier gateway’s records. Keep the existing deployment and its storage unchanged, and publish nothing new on it, until the replacement has served live traffic and proven its own rollback. Until then, moving the route back is the recovery path. Before changing dependencies or bindings, prove the pinned builder and independent recovery CLI understand both versions.
+Laranja is greenfield. Replace a component by starting the new one clean and moving traffic to it once it is verified. Do not build importers, handover protocols or compatibility paths for the earlier gateway’s records. Keep the existing deployment and its storage unchanged, and publish nothing new on it, until the replacement has served live traffic, proven its own rollback and observed another release since. Until then, moving the route back is the recovery path. Before changing dependencies or bindings, prove the pinned builder and independent recovery CLI understand both versions.
 
 An existing coordinator environment keeps its journal across upgrades. Never rewind its generations.
 

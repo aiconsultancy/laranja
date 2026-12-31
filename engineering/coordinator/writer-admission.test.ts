@@ -78,7 +78,7 @@ test(
 );
 
 test(
-  "damaged or foreign storage refuses every command and stays unchanged",
+  "damaged, foreign or unreadable storage refuses every command and stays unchanged",
   () =>
     Effect.gen(function* () {
       const keys = yield* identities();
@@ -87,17 +87,13 @@ test(
           Effect.gen(function* () {
             const client = yield* access(host, keys);
             const { policy } = client.rules;
-            const changeScope = { organizationId: "example", projectId: "app" };
-            yield* client.configure({
-              ...client.rules,
-              policy: { ...policy, changeScope },
-            });
             const inspect = host
               .request(scope, new Request("https://coordinator.test/"))
               .pipe(Effect.flatMap(success));
             const refuse = Effect.fnUntraced(function* (
               rows: Record<string, unknown>,
               commands: readonly (readonly [string, string])[],
+              status: 409 | 503 = 409,
             ) {
               const loaded = yield* host.request(
                 scope,
@@ -108,21 +104,28 @@ test(
               );
               expect(loaded.status).toBe(200);
               for (const [who, action] of commands)
-                expect(yield* client.status(who, action)).toBe(409);
+                expect(yield* client.status(who, action)).toBe(status);
               expect(yield* inspect).toEqual(rows);
             });
             // Records without a state must never be seeded over.
             for (const rows of [{ count: 3 }, { "refresh:other": {} }])
               yield* refuse(rows, [[operator, "Request"]]);
-            const view = yield* Schema.decodeUnknownEffect(EnvironmentView)(
-              yield* success(
-                yield* client.post(operator, {}, scope, "/_environment"),
-              ),
-            );
-            expect(view.actions).toEqual([]);
-            expect(view.blockers.join(" ")).toContain("not empty");
-
-            yield* client.configure(client.rules);
+            const changeScope = { organizationId: "example", projectId: "app" };
+            const withheld = Effect.fnUntraced(function* (blocker: string) {
+              yield* client.configure({
+                ...client.rules,
+                policy: { ...policy, changeScope },
+              });
+              const view = yield* Schema.decodeUnknownEffect(EnvironmentView)(
+                yield* success(
+                  yield* client.post(operator, {}, scope, "/_environment"),
+                ),
+              );
+              expect(view.actions).toEqual([]);
+              expect(view.blockers.join(" ")).toContain(blocker);
+              yield* client.configure(client.rules);
+            });
+            yield* withheld("did not start empty");
             yield* refuse({}, []);
             yield* client.accepted(operator, "Request", "reserved");
             const decode = Schema.decodeUnknownEffect(
@@ -135,7 +138,17 @@ test(
               [reviewer, "Approve"],
               [operator, "Cancel"],
             ]);
-            yield* refuse(reserved, []);
+            yield* withheld("did not start empty");
+            yield* client.put(scope + "/approval-fault", "unreadable-writer");
+            yield* refuse(reserved, [[reviewer, "Approve"]], 503);
+            yield* withheld("STORE is readable");
+            const control = yield* host.control;
+            yield* Effect.promise(() =>
+              control.delete(scope + "/approval-fault"),
+            );
+            // An approval needs the policy version of its own Request.
+            yield* refuse({}, []);
+            yield* client.accepted(operator, "Request", "reserved");
             yield* client.accepted(reviewer, "Approve", "approved");
             const approved = yield* decode(yield* inspect);
             for (const orphan of [

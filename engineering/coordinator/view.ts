@@ -54,7 +54,7 @@ import {
 import { snapshot } from "./snapshot.ts";
 import { afterPredecessor, switchJournal } from "./timeline.ts";
 import { execution } from "./worker.ts";
-import { canSeed, checkWriter, type TrustedBindings } from "./writer.ts";
+import { checkWriter, ownsStorage, type TrustedBindings } from "./writer.ts";
 
 type Model = typeof Environment.definition.state.Type;
 type Delivery = typeof Target.Type;
@@ -288,13 +288,16 @@ function pending(state: Exclude<Model, { _tag: "idle" }>) {
     generation: inFlight(state) ? Base.make(generation - 1) : generation,
   });
 }
+// Callers can reserve future names, so bound the search for a free one.
 const operationProbeLimit = 64;
 const writerUnavailable =
-  "Another release writer may own this environment. Check that STORE is readable and holds no gateway release. If it does, use a separate bucket and leave that release in place.";
+  "Another release writer may own this environment. Check that STORE is readable and holds no gateway release. Leave any release you find in place and give a new environment its own bucket.";
+const foreignStorage =
+  "Coordinator storage did not start empty. Use a new environment and leave these records in place.";
 const desiredUnavailable =
   "Check the desired pointer and manifest before proceeding.";
 const occupiedLabels =
-  "The operation labels are already reserved. Check provider history before proceeding.";
+  "The operation labels are already reserved. Check this environment’s history before proceeding.";
 const writerAvailable = ({ bindings }: Host) =>
   Effect.isSuccess(checkWriter(bindings));
 const options = Effect.fnUntraced(function* (
@@ -353,18 +356,12 @@ const options = Effect.fnUntraced(function* (
       : state.plan.evidence;
   if (!(yield* writerAvailable(host)))
     return { offers, evidence, blocker: writerUnavailable };
+  if (!ownsStorage(kv)) return { offers, evidence, blocker: foreignStorage };
   if (state._tag === "idle") {
     const count = kv.get("count") ?? 0;
     if (!Schema.is(Schema.Natural)(count))
       return yield* Effect.fail(unavailable());
     const { generation } = state;
-    if (kv.get("state") === undefined && !canSeed(kv))
-      return {
-        offers,
-        evidence,
-        blocker:
-          "Coordinator storage is not empty. Reconcile it before the first Request.",
-      };
     let blocker: string | undefined;
     const next = (plan: Delivery["plan"]) => {
       const base = "release-" + count + "-" + plan.id.slice(0, 32);
