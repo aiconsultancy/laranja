@@ -6,7 +6,7 @@ Start with a clean Laranja checkout and a new site in your own Cloudflare accoun
 
 Use a Cloudflare zone with a dedicated, unused hostname, R2 enabled, and a Zero Trust team with a working login method. Pick one verified reviewer email. Check for overlapping Access applications, cache rules, DNS records and Worker names before continuing. Use a fresh hostname per site. Existing gateways should follow [the upgrade instructions](team-access.md#upgrade-and-recover) instead.
 
-Use Terraform 1.9 or newer, the pinned Bun, Wrangler 4, jq, curl and Bash. Use scoped operator credentials for Access applications and policies, service tokens, R2, Workers and the target zone's custom domain. Keep them out of the runner. The [Terraform root](../deploy/preview/main.tf) creates two preview service tokens, an Access application with its own policies and a private bucket. Cloudflare usage charges may apply. Terraform state contains **all service secrets**, including production credentials when enabled. Use encrypted, access-controlled storage with locking and backup. Keep state, plans and operator files outside Git. Never run this workflow on a pull request checkout.
+Use Terraform 1.9 or newer, the pinned Bun, Wrangler 4, jq, curl and Bash. Use scoped operator credentials for Access applications and policies, service tokens, R2, Workers and the target zone's custom domain. Keep them out of the runner. The [Terraform root](../deploy/preview/main.tf) creates two preview service tokens, an Access application with its own policies and a private bucket. Cloudflare usage charges may apply. Terraform state contains **all secrets it creates**, including managed production credentials. Use encrypted, access-controlled storage with locking and backup. Keep state, plans and operator files outside Git. Never run this workflow on a pull request checkout.
 
 Confirm write access for service tokens and Access applications and policies, including when you can already list them. Check bucket lifecycle and Worker custom domain permissions too. A successful plan alone cannot confirm write access. If an apply fails with a 403, preserve the working directory and state, correct the operator permissions and plan again against the same state so Terraform can reuse resources it already created.
 
@@ -120,7 +120,7 @@ To pause, stop the watcher and revoke the corresponding Access service token. Ke
 
 ## Enable verified promotion
 
-Leave this off for a preview-only site. To let a trusted verifier register evidence and a different operator promote or roll back, first complete [the gateway upgrade and release freeze](cloud-preview.md#ship-a-change) if upgrading an existing deployment. Use this option only when Terraform owns the site's complete policy. Refreshing the secret replaces any manual grants. The policy and credential outputs are separate for delivery, but anyone with Terraform state access can obtain **both release identities**. Restrict state and provisioning access accordingly.
+Leave this off for a preview-only site. To let a trusted verifier register evidence and a different operator promote or roll back, first complete [the gateway upgrade and release freeze](cloud-preview.md#ship-a-change) if upgrading an existing deployment. Use this option only when Terraform owns the site's complete policy. Refreshing the secret replaces any manual grants. The policy and credential outputs are separate for delivery, but anyone with Terraform state access can obtain **both release identities** in the default configuration. Restrict state and provisioning access accordingly.
 
 Start with a working preview-only installation. Keep production writes frozen and use the trusted checkout. Rebuild and deploy the gateway, then use the existing reader identity to check the release contract before granting production access. The new gateway rejects a key-only promotion as malformed (400). The older gateway would accept that format and then deny the reader (403). The synthetic key below has no live target. If the check fails, stop and confirm the gateway version, hostname and reader access.
 
@@ -152,6 +152,34 @@ terraform -chdir="$site" output -json operator_credentials | import_operator_sec
 ```
 
 4. Verify each identity through `/p/identity`. Both should report preview read access and no publishing access. The verifier can read release status and register evidence from a trusted checkout. Only the operator can promote and roll back. The identity endpoint cannot establish those release permissions. On a disposable site with synthetic content, follow [the release procedure](cloud-preview.md#ship-a-change). Check that the operator is denied registration and the verifier is denied promotion with otherwise valid arguments. Confirm the generation stays unchanged on denial before promoting as the operator. Rotate each service token before its 90-day expiry.
+
+## Use an independently managed verifier
+
+For [signed handover](../engineering/coordinator/README.md#handover-approval), the verifier must control its own credentials. Before enabling verified promotion, have the independent service create a fresh, dedicated Access service token in the same account under separate administration. Record its token UUID and client ID in the protected site configuration. The service keeps the secret throughout.
+
+Separate the installer from both release actors. The installer holds the Cloudflare provisioning API credential and protected Terraform state. Deliver only the operator client credentials to the operator. The installer remains trusted. Keep service token management, Access policy writes and Worker deployment rights away from both release actors. Remove temporary provisioning access and verify that neither actor can issue or rotate the other’s token. If one administrator can still act as both, keep approval closed.
+
+```hcl
+enable_verified_promotion = true
+external_verifier = {
+  id        = "12345678-1234-1234-1234-123456789abc"
+  client_id = "example.access"
+}
+```
+
+Follow the promotion steps above with one new managed token, the operator. Skip the verifier secret export. Stop on any plan creating a verifier token. Before installing a promotion policy, require its sole verifier to match the independently supplied client ID. Terraform reads the external token metadata and checks the ID pair, enabled status and expiry at plan time. Recheck before dispatch. Confirm the Access policy and the sole verifier grant against the independent service’s authenticated identity. Verify the operator cannot retrieve or rotate its credential, change the verifier service or approve the order. Check role history and prior state backups separately. A matching ID pair cannot establish custody. Never reuse a formerly managed token.
+
+Freeze writes and close all handover channels before changing identities. Preserve the journal and recovery records. If a signed operation is pending or depends on the previous grants, reconcile it before changing policy. To switch from managed credentials, complete both shutdown stages below first. Never apply a plan that deletes a still-attached token. Review the new identities and regenerate any unsigned orders before reopening access.
+
+### Shut down an external verifier
+
+Use the [shutdown procedure](#disable-verified-promotion) with these changes. The two-token state and deletion checks there apply only to installer-managed tokens.
+
+1. Freeze writes, close the channels, revoke coordinator grants and remove both release roles from the Worker as below. If the verifier is unavailable, proceed with revocation immediately. Check the operator denials and reader access. Record the missing verifier check.
+2. An expired or missing verifier can block every apply while promotion is on. Skip the separate observer retirement apply. In stage 1 keep `external_verifier`, disable promotion and set `retain_release_tokens = true`. In that same apply, if observation was enabled, disable it and set `retain_observer_token = true`. If runner updates were enabled, stop the controller, disable updates and set `retain_controller_token = true`. Use retention flags only for installed tokens. Keep the operator and any retained observer and controller in managed state. Refresh the Worker with the resulting preview-only policy. Read back the applied Access application and confirm all detached token UUIDs are absent. Independently verify the policy supplied to the deployed Worker version omits both principals and release grants. Retain the deployment receipt. Stop on any unexpected access.
+3. Clear `external_verifier` when setting `retain_release_tokens = false` in stage 2. Clear any observer and controller retention flags at the same time. Expect deletion of the operator and any explicitly retained observer and controller. Verify those tokens are gone. Confirm retirement of the external token separately with the custodian or authoritative provider records. If the old client is unavailable, require independent confirmation of revocation across Access, the Worker and coordinator before resuming writes. A missing reply proves nothing.
+
+Never remove the setting while promotion is enabled, which would create a managed replacement.
 
 ## Give the coordinator an independent observer
 
