@@ -89,8 +89,18 @@ test.each([human, "service:recovery.access"])(
               };
               yield* configure({
                 ...expired,
+                delegations: rules.delegations.map((row) => ({
+                  ...row,
+                  agent: human,
+                  generation: live.generation,
+                })),
+              });
+              expect((yield* reconcile).status).toBe(403);
+              yield* configure({
+                ...expired,
                 policy: {
                   ...expired.policy,
+                  changeScope: { organizationId: "example", projectId: "app" },
                   members: [
                     ...expired.policy.members,
                     { principal: agent, team: "ops" },

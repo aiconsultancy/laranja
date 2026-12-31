@@ -121,10 +121,10 @@ export function recoveryRole(
   principal: typeof Principal.Type,
   target: typeof Target.Type,
 ) {
-  return principal.startsWith("user:")
-    ? matchesProject(rules.policy, target)
-    : rules.policy.changeScope !== undefined &&
-        directRole(rules, principal, target);
+  return (
+    (principal.startsWith("user:") || rules.policy.changeScope !== undefined) &&
+    directRole(rules, principal, target)
+  );
 }
 
 // The target uses the reservation's base generation. The host resolves the
@@ -177,9 +177,13 @@ export function grant(
     (action === "Deliver" && isRollback(target.plan))
   ) {
     if (isRunner || isObserver || !grants.some(admin)) return;
-    // The separate gateway hold and consent contracts retain their own policy.
-    if (action === "GatewayRecovery" && !principal.startsWith("user:")) return;
-    return recoveryRole(rules, principal, target) ? result : undefined;
+    // Keep the original human Rollback and gateway checks for existing journals.
+    if (principal.startsWith("user:"))
+      return matchesProject(policy, target) ? result : undefined;
+    return action !== "GatewayRecovery" &&
+      recoveryRole(rules, principal, target)
+      ? result
+      : undefined;
   }
   if (action === "Start" || action === "Deliver" || action === "Observe") {
     if (

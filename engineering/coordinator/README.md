@@ -1223,7 +1223,10 @@ from the initiating, replacement and reconciling operators across rotations.
 After a service acts, retain a coordinator that understands its receipts.
 Earlier hosts reject this history and block subsequent releases and Restore.
 Service recovery requires an explicit `changeScope`. Verify that the project
-matches the production scope before upgrading. Existing human reconciliation
+matches the production scope before upgrading. Enabling this binding also
+requires a verified Change selection for new promotions. Reconcile, History and
+Rebuild reject anyone named as the agent for that operation, even under a
+malformed nomination naming a person. Existing human reconciliation
 receipts retain their original permission check. Run
 `bun test service-recovery.test.ts` for both paths through the production origin.
 

@@ -377,35 +377,45 @@ test("an operation nomination precludes direct handover and rollback across gene
   expect(compatibleGrants([ordinary, delegated])).toBe(true);
 });
 
-test("replay preserves the original human Reconcile grant across a project mismatch", () => {
-  const selected = decodeTarget(target);
-  const rules = decodeRules({
-    ...configured,
-    policy: {
-      ...policy,
-      changeScope: { organizationId: "example", projectId: "unrelated" },
-      members: [...policy.members, { principal: agent, team: "ops" }],
-    },
-    delegations: [],
-  });
-  strictEqual(selected._tag, "Some");
-  strictEqual(rules._tag, "Some");
-  for (const operator of [owner, agent]) {
-    const receipt = {
-      operator,
-      target: selected.value,
-      acknowledgedAt: 105,
-      authority: { expires: 200, policyVersion: "v1" },
-    };
-    const use = reconciliation({ get: () => receipt }, selected.value, 100, 110)
-      ?.steps[0];
-    const required = use?.grants[0];
-    if (!use || !required) throw new Error("Missing reconciliation grant");
-    expect(possibleGrant(rules.value, required, use.from, use.through)).toBe(
-      operator === owner,
-    );
-  }
-});
+test.each([
+  {},
+  { changeScope: { organizationId: "example", projectId: "unrelated" } },
+])(
+  "replay preserves the original human Reconcile grant under %j",
+  (binding) => {
+    const selected = decodeTarget(target);
+    const rules = decodeRules({
+      ...configured,
+      policy: {
+        ...policy,
+        ...binding,
+        members: [...policy.members, { principal: agent, team: "ops" }],
+      },
+      delegations: [],
+    });
+    strictEqual(selected._tag, "Some");
+    strictEqual(rules._tag, "Some");
+    for (const operator of [owner, agent]) {
+      const receipt = {
+        operator,
+        target: selected.value,
+        acknowledgedAt: 105,
+        authority: { expires: 200, policyVersion: "v1" },
+      };
+      const use = reconciliation(
+        { get: () => receipt },
+        selected.value,
+        100,
+        110,
+      )?.steps[0];
+      const required = use?.grants[0];
+      if (!use || !required) throw new Error("Missing reconciliation grant");
+      expect(possibleGrant(rules.value, required, use.from, use.through)).toBe(
+        operator === owner,
+      );
+    }
+  },
+);
 
 test("a service application grant does not confer separate gateway authority", () => {
   const rules = {
