@@ -157,6 +157,8 @@ terraform -chdir="$site" output -json operator_credentials | import_operator_sec
 
 For [signed handover](../engineering/coordinator/README.md#handover-approval), the verifier must control its own credentials. Before enabling verified promotion, have the independent service create a fresh, dedicated Access service token in the same account under separate administration. Record its token UUID and client ID in the protected site configuration. The service keeps the secret throughout.
 
+Separate the installer from both release actors. The installer holds the Cloudflare provisioning API credential and protected Terraform state. Deliver only the operator client credentials to the operator. The installer remains trusted. Keep service token management, Access policy writes and Worker deployment rights away from both release actors. Remove temporary provisioning access and verify that neither actor can issue or rotate the other’s token. If one administrator can still act as both, keep approval closed.
+
 ```hcl
 enable_verified_promotion = true
 external_verifier = {
@@ -165,11 +167,19 @@ external_verifier = {
 }
 ```
 
-Follow the promotion steps above with one new managed token, the operator. Skip the verifier secret export. Terraform reads the external token metadata and checks the ID pair, enabled status and expiry at plan time. Recheck before dispatch. Confirm the Access policy and the sole verifier grant against the independent service’s authenticated identity. Verify the operator cannot retrieve or rotate its credential, change the verifier service or approve the order. Check role history and prior state backups separately. A matching ID pair cannot establish custody. Never reuse a formerly managed token.
+Follow the promotion steps above with one new managed token, the operator. Skip the verifier secret export. Stop on any plan creating a verifier token. Before installing a promotion policy, require its sole verifier to match the independently supplied client ID. Terraform reads the external token metadata and checks the ID pair, enabled status and expiry at plan time. Recheck before dispatch. Confirm the Access policy and the sole verifier grant against the independent service’s authenticated identity. Verify the operator cannot retrieve or rotate its credential, change the verifier service or approve the order. Check role history and prior state backups separately. A matching ID pair cannot establish custody. Never reuse a formerly managed token.
 
 Freeze writes and close all handover channels before changing identities. Preserve the journal and recovery records. If a signed operation is pending or depends on the previous grants, reconcile it before changing policy. To switch from managed credentials, complete both shutdown stages below first. Never apply a plan that deletes a still-attached token. Review the new identities and regenerate any unsigned orders before reopening access.
 
-During shutdown keep `external_verifier` set through stage 1. The installer removes the verifier from Access without looking it up and retains only the managed operator release token. Remove `external_verifier` with `retain_release_tokens` in stage 2. Only the operator token is destroyed. The separate custodian must retire the external token and verify denial. Never remove the setting while promotion is enabled, which would create a managed replacement.
+### Shut down an external verifier
+
+Use the [shutdown procedure](#disable-verified-promotion) with these changes. The two-token state and deletion checks there apply only to installer-managed tokens.
+
+1. Freeze writes, close the channels, revoke coordinator grants and remove both release roles from the Worker as below. If the verifier is unavailable, proceed with revocation immediately. Check the operator denials and reader access. Record the missing verifier check.
+2. An expired or missing verifier can block every apply while promotion is on. Skip the separate observer retirement apply. In stage 1 keep `external_verifier`, disable promotion and set `retain_release_tokens = true`. In that same apply, if observation was enabled, disable it and set `retain_observer_token = true`. If runner updates were enabled, stop the controller, disable updates and set `retain_controller_token = true`. Use retention flags only for installed tokens. Keep the operator and any retained observer and controller in managed state. Refresh the Worker with the resulting preview-only policy. Read back the applied Access application and confirm all detached token UUIDs are absent. Independently verify the policy supplied to the deployed Worker version omits both principals and release grants. Retain the deployment receipt. Stop on any unexpected access.
+3. Clear `external_verifier` when setting `retain_release_tokens = false` in stage 2. Clear any observer and controller retention flags at the same time. Expect deletion of the operator and any explicitly retained observer and controller. Verify those tokens are gone. Confirm retirement of the external token separately with the custodian or authoritative provider records. If the old client is unavailable, require independent confirmation of revocation across Access, the Worker and coordinator before resuming writes. A missing reply proves nothing.
+
+Never remove the setting while promotion is enabled, which would create a managed replacement.
 
 ## Give the coordinator an independent observer
 

@@ -107,6 +107,16 @@ variable "retain_observer_token" {
     error_message = "Retain the observer token only after disabling observation on a production installation."
   }
 }
+variable "retain_controller_token" {
+  description = "Keep the detached update controller during promotion shutdown until Access removal is verified."
+  type        = bool
+  default     = false
+  nullable    = false
+  validation {
+    condition     = !var.retain_controller_token || var.retain_release_tokens
+    error_message = "Retain the controller only during release token detachment."
+  }
+}
 variable "retain_release_tokens" {
   description = "Temporarily keep detached tokens during promotion shutdown. Set only on an enabled installation when disabling promotion."
   type        = bool
@@ -157,6 +167,7 @@ data "cloudflare_zero_trust_access_service_token" "verifier" {
 resource "cloudflare_zero_trust_access_service_token" "client" {
   for_each = { for role, grants in merge(
     var.retain_release_tokens ? merge(local.preview_roles, local.release_roles) : local.clients_enabled,
+    var.retain_controller_token ? { controller = { preview = null, production = null } } : {},
     var.retain_observer_token ? { observer = { preview = null, production = null } } : {}
   ) : role => grants if role != "verifier" || var.external_verifier == null }
   account_id = var.account_id

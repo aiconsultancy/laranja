@@ -17,6 +17,10 @@ variables {
   external_verifier         = { id = "12345678-1234-1234-1234-123456789abc", client_id = "independent.access" }
 }
 run "use_external_verifier" {
+  variables {
+    enable_coordinator_observer = true
+    enable_runner_updates       = true
+  }
   assert {
     condition = (
       output.verifier_credentials == null && output.operator_credentials != null &&
@@ -33,15 +37,21 @@ run "detach_without_reading_verifier" {
   variables {
     enable_verified_promotion = false
     retain_release_tokens     = true
+    retain_observer_token     = true
+    retain_controller_token   = true
   }
   assert {
     condition = (
       length(data.cloudflare_zero_trust_access_service_token.verifier) == 0 &&
-      toset(keys(output.token_expiry)) == toset(["operator", "reader", "runner"]) &&
+      toset(keys(output.token_expiry)) == toset(["operator", "reader", "runner", "observer", "controller"]) &&
       !can(output.policy.verifiers) && output.operator_credentials == null &&
-      alltrue([for p in cloudflare_zero_trust_access_application.site.policies : alltrue([for rule in p.include : rule.service_token.token_id != var.external_verifier.id]) if p.decision == "non_identity"])
+      !can(output.policy.runner) && output.controller_credentials == null && output.observer_credentials == null &&
+      toset(flatten([
+        for p in cloudflare_zero_trust_access_application.site.policies :
+        [for rule in p.include : rule.service_token.token_id] if p.decision == "non_identity"
+      ])) == toset([for role in ["reader", "runner"] : cloudflare_zero_trust_access_service_token.client[role].id])
     )
-    error_message = "Retain only the managed operator during shutdown, even if the verifier has gone away."
+    error_message = "Detach all optional identities without deleting managed tokens or reading the external verifier."
   }
 }
 run "reject_mismatched_pin" {
@@ -81,4 +91,14 @@ run "reject_external_operator_collision" {
     values = { client_id = "independent.access" }
   }
   expect_failures = [cloudflare_zero_trust_access_application.site]
+}
+run "reject_invalid_token_id" {
+  command = plan
+  variables { external_verifier = { id = "invalid", client_id = "independent.access" } }
+  expect_failures = [var.external_verifier]
+}
+run "reject_controller_retention_outside_shutdown" {
+  command = plan
+  variables { retain_controller_token = true }
+  expect_failures = [var.retain_controller_token]
 }
