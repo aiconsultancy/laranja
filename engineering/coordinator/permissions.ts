@@ -114,9 +114,10 @@ function directRole(
   );
 }
 
-// Recovery and platform updates act on production directly. A service needs an
-// explicit production project. Existing human installations can predate
-// project bindings.
+// Recovery and platform updates act on production directly. Authorise the
+// caller first. This checks the project and nomination, not Admin, expiry or
+// revocation. A service needs an explicit production project. Existing human
+// installations can predate project bindings.
 export function directOperator(
   rules: typeof Rules.Type,
   principal: typeof Principal.Type,

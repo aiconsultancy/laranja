@@ -554,29 +554,6 @@ const platform = Effect.fnUntraced(function* (
     expect((yield* throughGateway("/p/platform", gateway, who)).status).toBe(
       403,
     );
-  // A service acts only for the project its policy names, and never as a
-  // nominated delegate.
-  const { changeScope, ...unbound } = rules.policy;
-  const nominated = {
-    id: "nominated",
-    delegator: human,
-    agent: promoter,
-    team: "ops",
-    operation: live.operation,
-    generation: live.generation,
-    plan: live.plan,
-    expires: now + 600_000,
-  };
-  for (const patch of [
-    { policy: unbound },
-    { policy: { ...unbound, changeScope: { ...changeScope, projectId: "x" } } },
-    { revoked: [promoter] },
-    { delegations: [nominated] },
-  ]) {
-    yield* put(production + "/rules", { ...rules, ...patch });
-    expect((yield* call(promoter, gateway)).status).toBe(403);
-  }
-  yield* put(production + "/rules", rules);
   expect(
     (yield* throughGateway("/p/platform", { ...gateway, ...pair })).status,
   ).toBe(400);
@@ -718,6 +695,11 @@ const platform = Effect.fnUntraced(function* (
   expect(
     (yield* throughGateway("/p/runner", runnerRequest, promoter)).status,
   ).toBe(200);
+  // Only the Admin who requested the update can repeat that request.
+  expect((yield* call(human, requestRunner)).status).toBe(403);
+  expect(yield* success(yield* call(promoter, requestRunner))).toEqual(
+    requestRunner,
+  );
   yield* Effect.promise(() => site.put("runner/update-v1", stored));
   const data = { ...paired, target: expected, report };
   yield* put(key + "evidence", data);
@@ -805,6 +787,34 @@ const platform = Effect.fnUntraced(function* (
     (yield* measure(replacement, { target: live, observedAt })).status,
   ).toBe(409);
   expect((yield* view).health).toBe("unknown");
+
+  // A service acts only for the project its policy names and never as a
+  // nominated delegate. The moved selection refuses an accepted caller with
+  // 409, so 403 can only come from the identity check.
+  const { changeScope, ...unbound } = rules.policy;
+  const elsewhere = { ...changeScope, projectId: "other" };
+  const nominated = {
+    id: "nominated",
+    delegator: human,
+    agent: promoter,
+    team: "ops",
+    operation: live.operation,
+    generation: live.generation,
+    plan: live.plan,
+    expires: now + 600_000,
+  };
+  for (const [patch, person, service] of [
+    [{}, 409, 409],
+    [{ policy: unbound }, 409, 403],
+    [{ policy: { ...unbound, changeScope: elsewhere } }, 403, 403],
+    [{ revoked: [promoter] }, 409, 403],
+    [{ delegations: [nominated] }, 409, 403],
+  ] as const) {
+    const changed = yield* encode({ ...rules, ...patch });
+    yield* Effect.promise(() => control.put(production + "/rules", changed));
+    expect((yield* call(human, gateway)).status).toBe(person);
+    expect((yield* call(promoter, gateway)).status).toBe(service);
+  }
 });
 
 test(
