@@ -436,7 +436,9 @@ test("recovery allows only the held read even for an administrator with a valid 
   expect((await call("/p/mcp")).status).toBe(403);
   Object.assign(bindings, recoveryBinding());
   expect((await call("/p/project")).status).toBe(403);
-  Object.assign(bindings, recoveryBinding(), { ENVIRONMENT_EPOCH: "1" });
+  Object.assign(bindings, recoveryBinding(), {
+    ENVIRONMENT_SCOPE: "studio/other/production",
+  });
   expect((await call("/p/project", command("get_environment"))).status).toBe(
     503,
   );

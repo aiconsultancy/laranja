@@ -1,5 +1,4 @@
 export { ReleaseError } from "./errors.ts";
-export { decodeFence, encodeFence, fenceMaxSize } from "./internal/serving.ts";
 export {
   Evidence,
   EvidenceId,

@@ -6,7 +6,7 @@ This document records the agreed design, the current implementation and the orde
 
 ## What runs today
 
-The public pilot builds a Worker and a native Bun CLI, archives immutable bytes in R2, provisions a private preview and verifies it through Cloudflare Access. It has **three distinct operations**.
+The public gateway builds a Worker and a native Bun CLI, archives immutable bytes in R2, provisions a private preview and verifies it through Cloudflare Access. It has **three distinct operations**.
 
 | Operation | Current authority and evidence | Gap to close |
 | --- | --- | --- |
@@ -20,7 +20,7 @@ The TypeScript gateway runs on a Cloudflare Worker. It uses Effect UI to render 
 
 With an explicit project scope, the [hosted Change coordinator](hosted-changes.md) accepts an operator report from either source adapter. Effect UI, CLI and MCP compare the same pins, approve a revision and let a different principal select it. A trusted publisher can [preview a selected static site](hosted-changes.md#publish-the-selected-site) from a pinned Git checkout. The CLI rereads the selection around publication. A designated verifier can bind a private static preview and its byte check to one exact candidate generation. The three clients expose the ticket only while validation succeeds. One conditional R2 journal serialises each Change independently of the environment release decision. Reports are snapshots. A moved head becomes stale on the next sync. For scoped static releases, the gateway binds the selected pin and its verified receipt to release evidence. It checks the decision again before admitting promotion. A trusted verifier checks integration inputs when the merge SHA differs. Source polling, proposal amendments and atomic coordination across journals and releases remain open.
 
-The [signed environment rehearsal](../engineering/coordinator/README.md#selected-site-delivery) takes the original gateway proof and bundle through Alchemy.Domain in a local Durable Object. It checks the current selection before each external write and rebuilds D1 history after an observed switch. The [shared production view](../engineering/coordinator/README.md#production-clients) and the signed rollback path use that same coordinator. The gateway verifies HTML and CSS against the coordinator’s acknowledged target without a provider call on settled reads. Pending switches still require provider confirmation. A [nominated recovery operator](../engineering/coordinator/README.md#if-the-rollback-operator-loses-access) can complete the exact reserved rollback if the first operator loses authority before dispatch. The [static origin](../engineering/coordinator/README.md#static-origin) uses a separate R2 bucket with conditional writes and read-back. The local signed test runs it in Workerd with a synthetic observer. Fault injection uses a separate fixture. Production still uses the gateway writer. LAR-4 requires a live single-writer handover before activating the coordinator.
+The [signed environment rehearsal](../engineering/coordinator/README.md#selected-site-delivery) takes the original gateway proof and bundle through Alchemy.Domain in a local Durable Object. It checks the current selection before each external write and rebuilds D1 history after an observed switch. The [shared production view](../engineering/coordinator/README.md#production-clients) and the signed rollback path use that same coordinator. The gateway verifies HTML and CSS against the coordinator’s acknowledged target without a provider call on settled reads. Pending switches still require provider confirmation. A [nominated recovery operator](../engineering/coordinator/README.md#if-the-rollback-operator-loses-access) can complete the exact reserved rollback if the first operator loses authority before dispatch. The [static origin](../engineering/coordinator/README.md#static-origin) uses a separate R2 bucket with conditional writes and read-back. The local signed test runs it in Workerd with a synthetic observer. Fault injection uses a separate fixture. Production still uses the gateway writer. LAR-4 [starts a new environment](../engineering/coordinator/README.md#start-an-environment) on the coordinator, republishes the site there and then moves the route.
 
 The [paired platform rehearsal](../engineering/coordinator/README.md#worker-and-runner-authority) checks the selected release before the independent updater switches the Worker or the gateway requests the runner CLI. The three clients read redacted paired evidence from that environment. The signed coordinator still relies on an independent operator to admit the exact plan and publish trusted records. Provider mutation and supervisor recovery remain separate. The hosted installation has not switched to this path.
 
@@ -76,18 +76,11 @@ Use one Effect Schema contract for Effect UI, CLI JSON and MCP. Decode identifie
 
 ### One release authority
 
-For an uncertain pilot Import, the installation owner may delegate the
-[staged status check](../engineering/coordinator/README.md#check-an-uncertain-import)
-to one authenticated person or agent for one environment and exact order for up to
-ten minutes. This lets automation reconcile a lost reply without a human
-session. The original operator remains on the order. The temporary window
-grants no command or approval rights. Close it after inspection and retire
-this path with pilot handover.
-Signed pilot handover accepts a person or agent with the same direct role.
-The approver must be independent of both requester and operator. The
-[handover rehearsal](../engineering/coordinator/README.md#handover-approval)
-covers service identities through Restore. Each installation must establish
-independent custody before enabling these roles.
+Each environment has one release writer from its first release. New environments
+[start empty](../engineering/coordinator/README.md#start-an-environment) and the
+coordinator is that writer. There is no migration of release records from the
+earlier gateway. People and agents hold the same roles, and the approver is a
+different identity from the requester and the operator.
 
 1. **Prepare.** Record the target, artefacts, policy, verified inputs, compatibility and plan digest. Use [Alchemy.Domain](alchemy-domain.md) for release decisions inside one Durable Object per organisation, project and environment. An infrastructure adapter may use Alchemy to plan and apply resources. It cannot approve them.
 2. **Reserve and authorise.** Journal the operation ID and exact inputs. An identical retry returns the prior outcome. Reject conflicting reuse, stale generation and competing reservations. When approval is required, bind it to a distinct authorised principal and the exact plan. Recheck both grants, evidence and freshness at execution.
@@ -110,8 +103,8 @@ These are acceptance boundaries. Each may take several PRs. The issue tracker ho
 
 | Order | Work | Evidence required to finish |
 | --- | --- | --- |
-| 1 · LAR-10 | Shared release contract and decision replay | Extract the gateway’s decisions. Exercise the selected Domain model offline. Compare the same histories, including legacy state, races, grant changes and recovery. Resolve discrepancies before changing writers. |
-| 2 · LAR-11 | Environment coordinator and storage migration | Prove restart and one effective execution across crashes. Rebuild indexes. Rehearse cutover and recovery under real storage and permission constraints. |
+| 1 · LAR-10 | Shared release contract and decision replay | Extract the gateway’s decisions. Exercise the selected Domain model offline. Compare the same histories, including races, grant changes and recovery. |
+| 2 · LAR-11 | Environment coordinator | Prove restart and one effective execution across crashes. Rebuild indexes. Start an empty environment and recover it under real storage and permission constraints. |
 | 3 · LAR-12 | Change identity and source adapters | Run two Artifacts solutions without GitHub. Repeat through a scoped GitHub App. Prove export, revocation, ref changes and stale approval rejection. |
 | 4 · LAR-13 | Effect UI, CLI and MCP parity | Hand a Change between people and agents. Show the same scoped actions, blockers, evidence and history. Exercise denials, settings and event resumption. |
 | 5 · LAR-4 | End-to-end release | From a clean checkout, build once and promote the verified site and Worker bytes. Use the same release contract to ship the platform, including runner receipts. |
@@ -122,6 +115,8 @@ LAR-2 groups v1. LAR-3 established the earlier model and local tests. It does no
 
 ## Migration and change control
 
-During replay the existing writer stays authoritative. Shadow decisions have no provider credentials or write path. Before changing dependencies or bindings, prove the pinned builder and independent recovery CLI understand both versions. Preserve original receipts and compare legacy state with the new representation. Pause writes, drain or reconcile outstanding operations, fence the former writer and activate one coordinator. Verify the serving version, grants and history before reopening writes. If the check fails, reconcile external effects and restore a single compatible writer without rewinding generations.
+Laranja is greenfield. Replace a component by starting the new one clean and moving traffic to it once it is verified. Do not build importers, handover protocols or compatibility paths for the earlier gateway’s records. Keep the existing deployment and its storage unchanged, and publish nothing new on it, until the replacement has served live traffic, proven its own rollback and observed another release since. Until then, moving the route back is the recovery path. Before changing dependencies or bindings, prove the pinned builder and independent recovery CLI understand both versions.
+
+An existing coordinator environment keeps its journal across upgrades. Never rewind its generations.
 
 For any proposed deviation, identify the affected invariant, user impact, alternatives, migration, recovery and acceptance test. Obtain a maintainer decision and update this document, owning issue and checks together. Record temporary exceptions with an owner and removal condition. Do not infer a permanent decision from a prototype, passing CI or a successful rollout.

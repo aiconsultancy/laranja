@@ -7,7 +7,7 @@ import type { Scope } from "./environment.ts";
 import { ProviderUnavailable } from "./provider.ts";
 
 // Only the coordinator can write this private R2 destination. Its pointer
-// remains separate from the desired manifest, including during handover.
+// remains separate from the desired manifest.
 export const originKey = (scope: typeof Scope.Type) =>
   `origin/${scope}/current.json`;
 

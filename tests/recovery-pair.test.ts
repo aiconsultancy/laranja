@@ -81,7 +81,6 @@ test("records both exact archived pairs and independently verifies the approved 
         STORE: "r2_bucket",
         CONTROL: "r2_bucket",
         INDEX: "d1",
-        HANDOVER: "plain_text",
       });
       expect(plan.coordinator.worker.requiredBindings).not.toHaveProperty(
         "JWKS",

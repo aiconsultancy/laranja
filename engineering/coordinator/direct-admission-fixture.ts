@@ -45,7 +45,6 @@ const fault = Schema.TaggedUnion({
       "applied",
       "pending",
       "refresh:other",
-      "handover:receipt:1",
       "recovery:reconcile:other",
       retainedFolder,
     ]),

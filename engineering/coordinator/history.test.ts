@@ -85,13 +85,8 @@ test(
                 ).toBe(403);
                 const request = { action, target: live };
                 expect(
-                  (yield* post(
-                    human,
-                    request,
-                    anotherScope,
-                    undefined,
-                    "/_recovery",
-                  )).status,
+                  (yield* post(human, request, anotherScope, "/_recovery"))
+                    .status,
                 ).toBe(403);
               }
               expect(yield* denied(human, "Cancel")).toBe(400);

@@ -468,7 +468,7 @@ test.each([
               expires: mode === "order expired" ? shortExpiry : now + 300_000,
             };
             expect(yield* edit("recovery-hold", order)).toBe(true);
-            const first = yield* post(human, order, scope, undefined, "/_hold");
+            const first = yield* post(human, order, scope, "/_hold");
             expect(first.status).toBe(200);
             if (
               holdFaults.some((profile) => profile === mode) &&
@@ -488,7 +488,7 @@ test.each([
             };
             const stage = (body: unknown) => edit("recovery-consent", body);
             const confirm = (who: string, body: unknown = decision) =>
-              post(who, body, scope, undefined, "/_approve-recovery");
+              post(who, body, scope, "/_approve-recovery");
             expect((yield* confirm(backup)).status).toBe(403);
             for (const who of [human, reviewer, agent]) {
               const other = { ...decision, approver: who };
@@ -529,7 +529,6 @@ test.each([
               mode === "still future" ||
               mode === "orphan before approval" ||
               mode === "noninitial writer" ||
-              mode === "orphan import" ||
               mode === "unwitnessed gateway" ||
               mode === "stale gateway" ||
               mode === "unwitnessed incident" ||
@@ -610,7 +609,7 @@ test.each([
               decision: acceptedDecision,
             };
             const start = (who: string, body: unknown = dispatch) =>
-              post(who, body, scope, undefined, "/_dispatch-recovery");
+              post(who, body, scope, "/_dispatch-recovery");
             if (
               mode === "later application" ||
               mode === "later null" ||
@@ -935,7 +934,6 @@ test.each([
             expect(yield* revoke).toBe(false);
           }),
         keys.jwks,
-        undefined,
         fault ?? (rewind ? "rewind-hold" : delayed ? "late-hold" : "hold"),
         keys.issuer,
       );

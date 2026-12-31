@@ -21,15 +21,10 @@ import {
   rollbackRecoveryKey,
   RollbackRecoveryReceipt,
 } from "./journal.ts";
-import {
-  afterPredecessor,
-  importedOperations,
-  switchJournal,
-  checkWriter,
-  type TrustedBindings,
-} from "./migration.ts";
 import { grant } from "./permissions.ts";
+import { afterPredecessor, switchJournal } from "./timeline.ts";
 import { confirmed, deliver, execution } from "./worker.ts";
+import { checkWriter, type TrustedBindings } from "./writer.ts";
 
 const sameTarget = Schema.toEquivalence(Target);
 
@@ -37,7 +32,6 @@ export const resumeRollback = Effect.fn("coordinator.resumeRollback")(
   function* (
     ctx: DurableObjectState,
     bindings: TrustedBindings,
-    request: Request,
     session: Session,
   ) {
     const { storage } = ctx;
@@ -82,7 +76,7 @@ export const resumeRollback = Effect.fn("coordinator.resumeRollback")(
     const permitted = (now: number) =>
       nomination.expires > now &&
       !grant(rules, state.executor, "Cancel", reserved, now);
-    const writer = checkWriter(kv, bindings, request, scope);
+    const writer = checkWriter(bindings);
     const clock = yield* Clock.Clock;
     let checked = yield* current(bindings.CONTROL, session);
     if (!permitted(checked)) return deny();
@@ -146,9 +140,6 @@ export const resumeRollback = Effect.fn("coordinator.resumeRollback")(
       return reply(saved);
     }
     if (
-      importedOperations(kv, scope, { now: checked, policy: session })?.has(
-        target.operation,
-      ) !== false ||
       kv.get(reconcileKey(target)) !== undefined ||
       !afterPredecessor(kv, scope, generation, checked, session, saved)
     )

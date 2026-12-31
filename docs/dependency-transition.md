@@ -28,9 +28,9 @@ The [builder](../src/hosts/self-build.ts) checks committed regular files at HEAD
 
 The [recovery plan](../src/hosts/recovery-pair.ts) binds the revision, build fingerprints, Linux architecture, image, Worker and CLI digests, exact manifest bytes and expected Worker binding contracts. Both profiles build the same revision. This pilot is a compatibility build. Compare its digest and binding contract with the installed version and retain the actual deployed backup separately. Inspect the files and plan independently. Retain the approved digest outside the archive along with the independent CLI, configuration and access to recovery credentials. A locally computed digest alone cannot authorise a switch.
 
-Bind `PROVIDER` to a dedicated private R2 bucket for the static origin. For a fresh installation only the coordinator writes `origin/<scope>/current.json`. To import an existing pilot, the trusted migration operator first verifies the live pilot receipt and bytes, then uses a temporary grant limited to this isolated destination to create the matching origin record only if absent. Read it back and revoke that grant before Import. An existing mismatch stops handover. Keep the pilot as the only release writer until fenced. After staging only the coordinator writes the origin. Keep it separate from `STORE` (artefacts and desired state) and `CONTROL` (trusted policy). Verify all three bucket identities and the gateway’s namespace, scope and epoch against the installation plan before switching. The offline binding check confirms resource types only. Keep the independent verifier with its matching archive. A plan for a simulated provider cannot authorise this handover.
+Bind `PROVIDER` to a dedicated private R2 bucket for the static origin. It starts empty and only the coordinator writes `origin/<scope>/current.json`. Keep it separate from `STORE` (artefacts and desired state) and `CONTROL` (trusted policy). Verify all three bucket identities and the gateway’s namespace and scope against the installation plan before switching. The offline binding check confirms resource types only. Keep the independent verifier with its matching archive. A plan for a simulated provider cannot authorise a live installation.
 
-The signed coordinator requires outbound HTTPS to the trusted Access issuer’s certificate endpoint. Validate the installed audience, issuer and current grants with a real service identity before fencing the pilot. Verify refusal for an unauthorised principal. The recovery plan no longer includes a static JWKS binding. Keep a matching verifier for each archived plan.
+The signed coordinator requires outbound HTTPS to the trusted Access issuer’s certificate endpoint. Validate the installed audience, issuer and current grants with a real service identity before the first release. Verify refusal for an unauthorised principal. The recovery plan no longer includes a static JWKS binding. Keep a matching verifier for each archived plan.
 
 ## Verify recovery offline
 
@@ -50,34 +50,33 @@ laranja verify-recovery "$archive" "$approved_digest" --pilot-only
 
 This checks the approved plan and retained pilot only. The output includes `pilotOnly: true`. Both commands return verified paths for an operator. They do not execute files, change traffic or restore a database. Stop on any mismatch. The [existing gateway rollback procedure](gateway-updates.md#recover-independently) remains separate.
 
-## Rehearse handover
+## Rehearse a clean start
 
 Use a clean checkout and [both frozen installs](quality.md#quality-checks). The fast checks use synthetic compiler outputs. The workerd test uses disposable storage and signed local identities.
 
 ~~~bash
 bun test tests/dependency-transition.test.ts tests/recovery-pair.test.ts tests/self-build.test.ts tests/self-update.test.ts
 bun test tests/cloud.test.ts -t 'offline rollback'
-(cd engineering/coordinator && bun test handover.test.ts trusted.test.ts)
+(cd engineering/coordinator && bun test trusted.test.ts writer-admission.test.ts)
 ~~~
 
-Run the [writer handover](../engineering/coordinator/README.md#writer-handover) against an existing disposable release. Before moving a live installation, prove the actual binding inventory, independent observation, provider reconciliation and traffic recovery. Keep the existing authority and previous pair through the [cutover checks](architecture.md#migration-and-change-control) and rollback window.
+[Start an environment](../engineering/coordinator/README.md#start-an-environment) in a disposable installation. Before moving live traffic, prove the actual binding inventory, independent observation, provider reconciliation and traffic recovery. Keep the previous installation until the replacement has [proven its own rollback and observed another release since](architecture.md#migration-and-change-control).
 
 ## Check serving during recovery
 
 Use only a disposable installation with its own storage, provider destination, signed test principals and private control channel. Keep the operator credentials outside the installation. Retain the deployed gateway version, its exact bytes and binding inventory, and the original release and evidence. Check the recovery copy independently before changing traffic.
 
-1. Install the fence-aware gateway **before** Pause. Read the site through it and compare the HTML with the verified pilot release. Leave the old gateway available for recovery only after Restore.
-2. Race a final pilot write against Pause. Require a conflict, repeat Import with the winner and pause again. Verify that a delayed conditional write fails. Probe the site during Pause, Activate and delivery. It should keep serving the imported HTML even if the coordinator is unavailable.
-3. Switch the isolated provider to the candidate and discard its acknowledgement. Read the origin object directly. Record its R2 version and compare the target with the desired manifest and actual response bytes independently. Retry delivery and require the same deployment with one effective switch. Require a separate authorised observer to confirm it. A failure on the interrupted command must leave the site readable.
-4. Attempt Restore with evidence missing and verify refusal. Supply the verified archive and restore the latest settled generation. Check the ordinary pointer and site bytes before returning traffic to the retained gateway version. Check its bindings, grants, audit history and receipt replay. A stale writer must remain unable to advance the release.
-5. Remove the test endpoint, compute and storage. Confirm the pre-existing deployment is unchanged.
+1. Ship a first release and compare the served HTML with the verified release. Write a `release` object to STORE and check that the coordinator refuses to deliver. Remove it.
+2. Switch the isolated provider to the candidate and discard its acknowledgement. Read the origin object directly. Record its R2 version and compare the target with the desired manifest and actual response bytes independently. Retry delivery and require the same deployment with one effective switch. Require a separate authorised observer to confirm it. A failure on the interrupted command must leave the site readable.
+3. Attempt a rollback with evidence missing and verify refusal. Supply the verified archive and roll back to the retained release. Check the site bytes, grants, audit history and receipt replay. Move the route back to the previous installation and check it still serves.
+4. Remove the test endpoint, compute and storage. Confirm the pre-existing deployment is unchanged.
 
-A malformed marker or a missing or corrupt bundle still stops serving. Never fall back to an arbitrary older snapshot. If restoration fails, keep the fence-aware reader installed and reconcile the provider and archived evidence before retrying.
+A missing or corrupt bundle stops serving. Never fall back to an arbitrary older snapshot. Reconcile the provider and archived evidence before retrying.
 
 ## Restart and projection loss
 
-Use a builder made from the reviewed revision, as described in [Prepare a retained pair and a candidate](#prepare-a-retained-pair-and-a-candidate). Keep a separate trusted verifier for the resulting handover archive.
+Use a builder made from the reviewed revision, as described in [Prepare a retained pair and a candidate](#prepare-a-retained-pair-and-a-candidate). Keep a separate trusted verifier for the resulting archive.
 
 In the disposable installation, withhold the provider reply **after** confirming the switch. Restart the environment object and compare its stable identity, new instance identifier and persisted pending operation. Expire the original runner and observer grants. Follow the [signed recovery procedure](../engineering/coordinator/README.md#recovery-after-a-provider-switch) and verify that the provider object version stays unchanged.
 
-Rebuild the index while observation is pending. Check the three decisions and the delegated actor. After independent verification, remove only the disposable scope’s projection and confirm that History refuses it. Restart the same object, reconstruct the four ordered rows and compare them with the journal. Verify the served site, release pointer and historical receipt after Restore. Keep fault injection, operator credentials and test infrastructure outside the gateway and coordinator builds.
+Rebuild the index while observation is pending. Check the three decisions and the delegated actor. After independent verification, remove only the disposable scope’s projection and confirm that History refuses it. Restart the same object, reconstruct the four ordered rows and compare them with the journal. Verify the served site and historical receipts afterwards. Keep fault injection, operator credentials and test infrastructure outside the gateway and coordinator builds.

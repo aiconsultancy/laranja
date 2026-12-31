@@ -271,14 +271,14 @@ export const verifyCandidate = Effect.fn("coordinator.verifyCandidate")(
 
 // Recovery checks the previously admitted bytes and immutable proof. It
 // does not require the old preview or its selection to remain active.
-const pilotBundle = Schema.fromJsonString(Bundle);
+const archivedBundle = Schema.fromJsonString(Bundle);
 const verifyBundle = Effect.fnUntraced(function* (
   bucket: CandidateBucket,
   digest: typeof Receipt.Type.artifactDigest,
 ) {
   const asset = yield* readBytes(bucket, "assets/" + digest, 3 * 1024 * 1024);
   const bundle = yield* utf8(asset).pipe(
-    Effect.flatMap(Schema.decodeEffect(pilotBundle, strict)),
+    Effect.flatMap(Schema.decodeEffect(archivedBundle, strict)),
     Effect.mapError(invalid),
   );
   if (!verified(bundle, digest)) return yield* invalid();
@@ -310,20 +310,3 @@ export const verifyRetained = Effect.fn("coordinator.verifyRetained")(
     return evidence;
   },
 );
-
-export const verifyPilot = Effect.fn("coordinator.verifyPilot")(function* (
-  bucket: CandidateBucket,
-  pointer: typeof State.Type,
-) {
-  for (const [digest, id] of [
-    [pointer.current, pointer.currentEvidence],
-    [pointer.previous, pointer.previousEvidence],
-  ] as const) {
-    if (!digest) {
-      if (id) return yield* invalid();
-      continue;
-    }
-    if (!id) yield* verifyBundle(bucket, digest);
-    else yield* verifyRetained(bucket, digest, id, pointer.generation);
-  }
-});

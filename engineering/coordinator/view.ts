@@ -43,14 +43,6 @@ import {
   rollbackRecovery,
   started,
 } from "./journal.ts";
-import {
-  afterPredecessor,
-  canSeed,
-  checkWriter,
-  importedOperations,
-  switchJournal,
-  type TrustedBindings,
-} from "./migration.ts";
 import { Rules, active, grant } from "./permissions.ts";
 import { platformProjection } from "./platform.ts";
 import {
@@ -60,7 +52,9 @@ import {
   verifyRetained,
 } from "./proof.ts";
 import { snapshot } from "./snapshot.ts";
+import { afterPredecessor, switchJournal } from "./timeline.ts";
 import { execution } from "./worker.ts";
+import { checkWriter, ownsStorage, type TrustedBindings } from "./writer.ts";
 
 type Model = typeof Environment.definition.state.Type;
 type Delivery = typeof Target.Type;
@@ -294,20 +288,18 @@ function pending(state: Exclude<Model, { _tag: "idle" }>) {
     generation: inFlight(state) ? Base.make(generation - 1) : generation,
   });
 }
-// Include occupied imports in the total probe budget for each plan.
+// Callers can reserve future names, so bound the search for a free one.
 const operationProbeLimit = 64;
 const writerUnavailable =
-  "The coordinator writer is unavailable. Check ownership, epoch and the pilot fence.";
+  "Another release writer may own this environment. Check that STORE is readable and holds no gateway release. Leave any release you find in place and give a new environment its own bucket.";
+const foreignStorage =
+  "Coordinator storage did not start empty. Use a new environment and leave these records in place.";
 const desiredUnavailable =
   "Check the desired pointer and manifest before proceeding.";
-const unverifiedLabels =
-  "Check the staging records and reserved operation labels.";
 const occupiedLabels =
-  "The operation labels are already reserved. Check provider history before proceeding.";
-const writerAvailable = (
-  { ctx, bindings, request }: Host,
-  scope: typeof Scope.Type,
-) => Effect.isSuccess(checkWriter(ctx.storage.kv, bindings, request, scope));
+  "The operation labels are already reserved. Check this environment’s history before proceeding.";
+const writerAvailable = ({ bindings }: Host) =>
+  Effect.isSuccess(checkWriter(bindings));
 const options = Effect.fnUntraced(function* (
   host: Host,
   who: Reader,
@@ -362,22 +354,14 @@ const options = Effect.fnUntraced(function* (
     state._tag === "idle"
       ? (plan?.evidence ?? state.liveEvidence)
       : state.plan.evidence;
-  if (!(yield* writerAvailable(host, scope)))
+  if (!(yield* writerAvailable(host)))
     return { offers, evidence, blocker: writerUnavailable };
+  if (!ownsStorage(kv)) return { offers, evidence, blocker: foreignStorage };
   if (state._tag === "idle") {
     const count = kv.get("count") ?? 0;
     if (!Schema.is(Schema.Natural)(count))
       return yield* Effect.fail(unavailable());
     const { generation } = state;
-    if (kv.get("state") === undefined && !canSeed(kv, bindings))
-      return {
-        offers,
-        evidence,
-        blocker:
-          "Coordinator storage is not empty. Reconcile it before the first Request.",
-      };
-    const occupied = importedOperations(kv, scope, { now, policy: who });
-    if (!occupied) return { offers, evidence, blocker: unverifiedLabels };
     let blocker: string | undefined;
     const next = (plan: Delivery["plan"]) => {
       const base = "release-" + count + "-" + plan.id.slice(0, 32);
@@ -385,12 +369,6 @@ const options = Effect.fnUntraced(function* (
         const operation = Target.fields.operation.make(
           index === 0 ? base : base + "-" + index,
         );
-        const taken = occupied.has(operation);
-        if (taken === undefined) {
-          blocker = unverifiedLabels;
-          return;
-        }
-        if (taken) continue;
         if (kv.get(journalKey("Request", operation)) === undefined)
           return Target.make({ scope, generation, plan, operation });
       }
@@ -419,11 +397,6 @@ const options = Effect.fnUntraced(function* (
   }
   const target = pending(state);
   const applied = inFlight(state) && sameApplied(host, state);
-  const taken = applied
-    ? false
-    : importedOperations(kv, scope, { now, policy: who })?.has(
-        target.operation,
-      );
   if (inFlight(state)) {
     if (
       state.executor === principal &&
@@ -437,7 +410,7 @@ const options = Effect.fnUntraced(function* (
       // fresh write. Desired state alone never proves that switch.
       const next = execution(state);
       if (observed && sameTarget(observed, next)) offer("Deliver", target);
-      else if (taken === false) {
+      else {
         // Before dispatch a rollback can still advance from its confirmed
         // predecessor. A pending switch requires the exact new desired state.
         // The archive read can outlive a manifest change. Check desired
@@ -461,20 +434,10 @@ const options = Effect.fnUntraced(function* (
       }
     }
   } else {
-    if (
-      taken === false &&
-      state._tag === "reserved" &&
-      state.requester !== principal
-    )
+    if (state._tag === "reserved" && state.requester !== principal)
       yield* propose("Approve", target).pipe(Effect.ignore);
     offer("Cancel", target);
   }
-  if (taken !== false)
-    return {
-      offers,
-      evidence,
-      blocker: taken ? occupiedLabels : unverifiedLabels,
-    };
   return { offers, evidence, blocker: undefined };
 });
 function sameApplied(host: Host, state: Model) {
@@ -537,7 +500,7 @@ const project = Effect.fnUntraced(function* (host: Host) {
   // Provider readback agreed with the journal. Keep history on lost
   // ownership but withdraw expired offers and their commands together.
   const { available, at } = yield* who.recheck(
-    proposed.length ? writerAvailable(host, scope) : undefined,
+    proposed.length ? writerAvailable(host) : undefined,
   );
   const observed =
     target &&
@@ -588,7 +551,7 @@ export const statusRequest = Effect.fnUntraced(function* (host: Host) {
   const { scope, serving, servingBy } = yield* readState(host, "provider");
   const actor = yield* reader(host, scope);
   const activeWriter =
-    servingBy !== undefined && (yield* writerAvailable(host, scope));
+    servingBy !== undefined && (yield* writerAvailable(host));
   yield* actor.recheck();
   if (servingBy === undefined || !activeWriter) return json(serving);
   return Response.json(serving, {

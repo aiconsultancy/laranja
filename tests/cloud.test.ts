@@ -2518,7 +2518,6 @@ const coordinatedBindings = [
     type: "plain_text",
     text: "studio/welcome/production",
   },
-  { name: "ENVIRONMENT_EPOCH", type: "plain_text", text: "3" },
 ];
 
 test("coordinated gateway preflight binds approval, origin and scope and isolates human and provider credentials", () =>

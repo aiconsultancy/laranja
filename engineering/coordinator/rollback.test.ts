@@ -47,7 +47,7 @@ const scenarios = [
   "lost pointer reply",
   "stalled dispatch",
   "provider drift",
-  "late pilot",
+  "late gateway release",
   "replacement operator",
   "replacement operator loses reply",
   "replacement operator expires",
@@ -72,24 +72,6 @@ const rehearse = Effect.fnUntraced(function* (
   const lost =
     scenario === "lost reply" ||
     scenario === "replacement operator loses reply";
-  const observe = Effect.fnUntraced(function* (
-    client: Effect.Success<ReturnType<typeof access>>,
-    target: typeof Target.Type,
-  ) {
-    yield* client.put(scope + "/observation", {
-      target,
-      healthy: true,
-      observer,
-      observedAt: yield* Clock.currentTimeMillis,
-    });
-    const receipt = yield* result(
-      yield* client.post(observer, { action: "Observe", target }),
-    );
-    expect(receipt).toMatchObject({
-      result: "verified",
-      generation: target.generation,
-    });
-  });
   const promote = Effect.fnUntraced(function* (base: number) {
     const client = yield* access(
       host,
@@ -109,9 +91,9 @@ const rehearse = Effect.fnUntraced(function* (
     return { client, live };
   });
   const first = yield* promote(0);
-  yield* observe(first.client, first.live);
+  yield* first.client.observe(first.live);
   const { client, live } = yield* promote(1);
-  if (scenario !== "failed promotion") yield* observe(client, live);
+  if (scenario !== "failed promotion") yield* client.observe(live);
   const { post, configure, rules } = client;
   const retained = first.live.plan;
   if (!retained.evidence) return yield* Effect.die("Missing retained proof");
@@ -150,16 +132,9 @@ const rehearse = Effect.fnUntraced(function* (
   yield* Effect.promise(() => control.delete(activeCandidateKey(scope)));
   const evidence = "verified/" + retained.evidence;
   const assets = "assets/" + retained.release;
-  const bundle = yield* json({
-    html: Buffer.from(first.client.html).toString("base64"),
-    css: null,
-  });
   const put = (key: string, body: string) =>
     Effect.promise(() => store.put(key, body));
-  const archive = Effect.gen(function* () {
-    yield* put(evidence, first.client.bytes);
-    yield* put(assets, bundle);
-  });
+  const { archive } = first.client;
   yield* archive;
   const hosted = {
     ...rules,
@@ -168,8 +143,7 @@ const rehearse = Effect.fnUntraced(function* (
       changeScope: { organizationId: "example", projectId: "app" },
     },
   };
-  const act = (body: unknown) =>
-    post(human, body, scope, undefined, "/_environment");
+  const act = (body: unknown) => post(human, body, scope, "/_environment");
   const environment = Effect.gen(function* () {
     return yield* Schema.decodeUnknownEffect(EnvironmentView)(
       yield* result(yield* act({})),
@@ -228,7 +202,7 @@ const rehearse = Effect.fnUntraced(function* (
     expect(yield* inspect).toEqual(accepted);
     yield* Effect.promise(() => restarted.put(manifest, bytes));
     expect((yield* run(human, "Deliver", target)).status).toBe(200);
-    yield* observe(client, exact);
+    yield* client.observe(exact);
     expect(yield* status).toEqual({ attempts: 3, switches: 3, target: exact });
     return;
   }
@@ -293,9 +267,9 @@ const rehearse = Effect.fnUntraced(function* (
     yield* put(pointerKey(scope), yield* json(live));
     expect(yield* status).toEqual({ attempts: 2, switches: 2, target: live });
   }
-  if (scenario === "late pilot") {
+  if (scenario === "late gateway release") {
     const before = yield* inspect;
-    yield* client.put(scope + "/approval-fault", "publish-pilot");
+    yield* client.put(scope + "/approval-fault", "publish-gateway");
     const refused = yield* start;
     expect(yield* Effect.promise(() => store.head("release"))).not.toBeNull();
     expect(yield* inspect).toEqual(before);
@@ -478,7 +452,6 @@ const rehearse = Effect.fnUntraced(function* (
           observer,
           { target: live, observedAt },
           scope,
-          undefined,
           "/_observation",
         )).status,
       ).toBe(200);
@@ -732,7 +705,7 @@ const rehearse = Effect.fnUntraced(function* (
     ).toBe(409);
     yield* configure(admins);
     expect((yield* deliver).status).toBe(409);
-    yield* observe(client, restored);
+    yield* client.observe(restored);
     expect(yield* result(yield* start)).toEqual(receipt);
     const rows = yield* Schema.decodeUnknownEffect(Schema.Array(HistoryRow))(
       yield* result(yield* client.recovery(successor, "Rebuild", restored)),
@@ -961,7 +934,7 @@ const rehearse = Effect.fnUntraced(function* (
       observer,
       healthy: true,
     });
-  } else yield* observe(client, restored);
+  } else yield* client.observe(restored);
   expect(yield* result(yield* start)).toEqual(receipt);
   expect((yield* deliver).status).toBe(409);
   expect(
@@ -988,13 +961,12 @@ test.each(scenarios)(
         yield* withRuntime(
           (host) => rehearse(host, keys, scenario),
           keys.jwks,
-          undefined,
           scenario === "lost reply" ||
             scenario === "replacement operator loses reply"
             ? "lose-provider-reply"
             : scenario.startsWith("rewind") ||
                 scenario === "refresh after claim" ||
-                scenario === "late pilot" ||
+                scenario === "late gateway release" ||
                 scenario === "occupied manifest" ||
                 scenario === "stalled dispatch" ||
                 scenario === "replacement operator expires"

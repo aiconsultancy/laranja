@@ -47,7 +47,6 @@ const CoordinatorWorker = Schema.Struct({
     STORE: Schema.Literal("r2_bucket"),
     CONTROL: Schema.Literal("r2_bucket"),
     INDEX: Schema.Literal("d1"),
-    HANDOVER: Schema.Literal("plain_text"),
   }),
 });
 const commonWorker = {
@@ -77,7 +76,6 @@ const coordinatorWorker = CoordinatorWorker.make({
     STORE: "r2_bucket",
     CONTROL: "r2_bucket",
     INDEX: "d1",
-    HANDOVER: "plain_text",
   },
 });
 export const RecoveryPlan = Schema.Struct({

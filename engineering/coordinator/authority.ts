@@ -6,7 +6,7 @@ import type {
 import { Clock, Effect, Option, Schema } from "effect";
 
 import { changeAuthority } from "../../src/hosts/access.ts";
-import { Principal, type State as Pilot } from "../../src/release/index.ts";
+import { Principal, type State as Pointer } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
 import {
   alreadyLive,
@@ -64,38 +64,6 @@ interface ControlReader {
   ): Promise<Pick<R2ObjectBody, "version" | "size" | "text"> | null>;
   head(key: string): Promise<Pick<R2ObjectBody, "version"> | null>;
 }
-
-// Pinned records must retain every original byte. R2's text() can
-// discard a BOM or replace malformed UTF-8 before digest verification.
-const controlBytes = Effect.fnUntraced(function* (
-  bucket: R2Bucket,
-  key: string,
-) {
-  const item = yield* Effect.tryPromise({
-    try: () => bucket.get(key),
-    catch: refused,
-  });
-  if (!item || item.size > 65536) return yield* Effect.fail(deny());
-  const bytes = yield* Effect.tryPromise({
-    try: () => item.arrayBuffer(),
-    catch: refused,
-  });
-  if (bytes.byteLength !== item.size) return yield* Effect.fail(deny());
-  return { bytes, version: item.version };
-});
-
-export const pinnedControl = Effect.fnUntraced(function* (
-  bucket: R2Bucket,
-  key: string,
-) {
-  const { bytes, version } = yield* controlBytes(bucket, key);
-  const text = yield* Effect.try({
-    try: () =>
-      new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes),
-    catch: () => deny(409),
-  });
-  return { bytes, text, version };
-});
 
 export const controlRecord = Effect.fnUntraced(function* (
   bucket: ControlReader,
@@ -490,7 +458,7 @@ function promotionWindow(
   kv: Reader,
   base: typeof Target.Type,
   phase: Exclude<Phase, { _tag: "recovering" }>,
-  original: typeof Pilot.Type,
+  original: typeof Pointer.Type,
   executor?: typeof Principal.Type,
 ) {
   const request = participant(kv, base, "Request");
@@ -579,7 +547,7 @@ function rollbackWindow(
   phase: Extract<Phase, { _tag: "executing" | "recovering" | "settled" }>,
   entry: NonNullable<ReturnType<typeof executionEntry>>,
   through: number,
-  original: typeof Pilot.Type,
+  original: typeof Pointer.Type,
 ): Admission | undefined {
   const { action, actor, generation } = entry.input;
   const recovery = rollbackRecovery(kv, target);
@@ -617,7 +585,7 @@ function rollbackWindow(
     if (phase.state._tag === "recovering") {
       // A failed rollback is followed by recovery to live. A retry of
       // the same evidence must agree exactly. If we had two slots,
-      // only Import or the immediately preceding promotion made them.
+      // only the start or the immediately preceding promotion made them.
       const next = executionEntry(kv, phase.state)?.input.action;
       if (
         next?._tag !== "Rollback" ||
@@ -665,7 +633,7 @@ export function admissionWindow(
   target: typeof Target.Type,
   phase: Phase,
   through: number,
-  original: typeof Pilot.Type,
+  original: typeof Pointer.Type,
 ): Admission | undefined {
   if (
     target.plan.kind !== "static" ||
@@ -737,7 +705,7 @@ function cancelledWindow(
   state: Extract<State, { _tag: "idle" }>,
   input: Change,
   authority: typeof Authority.Type,
-  original: typeof Pilot.Type,
+  original: typeof Pointer.Type,
 ) {
   const { scope, operation, generation, plan, actor } = input;
   const target = { scope, operation, generation, plan };
@@ -767,7 +735,7 @@ function openWindow(
   kv: Reader,
   state: State,
   through: number,
-  original: typeof Pilot.Type,
+  original: typeof Pointer.Type,
 ) {
   if (state._tag === "idle") return { steps: [] };
   if (!unobserved(kv, state)) return;
@@ -873,7 +841,7 @@ export type JournalWindow = {
 
 export function journalChronology(
   kv: Reader,
-  original: typeof Pilot.Type,
+  original: typeof Pointer.Type,
   retained: State,
   applied: typeof Target.Type | null,
   appliedAt: number | undefined,
@@ -972,7 +940,7 @@ export function journalChronology(
       through,
       after: reconciled.steps,
     });
-    return { windows, restoreAfter };
+    return windows;
   }
   return { record, finish };
 }

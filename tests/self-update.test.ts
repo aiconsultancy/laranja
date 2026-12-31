@@ -308,45 +308,35 @@ test("the updater inherits and compares the complete external coordinator bindin
     type: "plain_text",
     text: "studio/welcome/production",
   };
-  const epoch = { name: "ENVIRONMENT_EPOCH", type: "plain_text", text: "3" };
   const decode = (extra: readonly unknown[]) =>
     Schema.decodeUnknownSync(GatewayBundle)({
       ...legacyBundle,
       bindings: [...legacyBundle.bindings, ...extra],
     });
-  const coordinated = decode([namespace, scope, epoch]);
+  const coordinated = decode([namespace, scope]);
   expect(gatewayUploadBindings(coordinated)).toEqual<readonly unknown[]>([
-    ...[
-      "STORE",
-      "ACCESS_POLICY",
-      "ENVIRONMENTS",
-      "ENVIRONMENT_SCOPE",
-      "ENVIRONMENT_EPOCH",
-    ].map((name) => ({ name, type: "inherit", version_id: before })),
+    ...["STORE", "ACCESS_POLICY", "ENVIRONMENTS", "ENVIRONMENT_SCOPE"].map(
+      (name) => ({ name, type: "inherit", version_id: before }),
+    ),
     versionBinding,
   ]);
   expect(
-    preservesGatewayBindings(coordinated, decode([epoch, scope, namespace])),
+    preservesGatewayBindings(coordinated, decode([scope, namespace])),
   ).toBe(true);
   for (const changed of [
     [],
-    [namespace, scope],
-    [namespace, scope, { ...epoch, text: "4" }],
-    [namespace, { ...scope, text: "studio/other/production" }, epoch],
-    [{ ...namespace, script_name: "other" }, scope, epoch],
-    [{ ...namespace, namespace_id: "e".repeat(32) }, scope, epoch],
-    [{ ...namespace, environment: "other" }, scope, epoch],
+    [namespace, { ...scope, text: "studio/other/production" }],
+    [{ ...namespace, script_name: "other" }, scope],
+    [{ ...namespace, namespace_id: "e".repeat(32) }, scope],
+    [{ ...namespace, environment: "other" }, scope],
   ]) {
     expect(preservesGatewayBindings(coordinated, decode(changed))).toBe(false);
   }
   for (const bad of [
     [namespace],
     [scope],
-    [epoch],
-    [namespace, epoch],
-    [scope, epoch],
     [namespace, scope, scope],
-    [namespace, scope, { ...epoch, text: "0" }],
+    [namespace, scope, { ...scope, name: "ENVIRONMENT_EPOCH", text: "1" }],
     [namespace, { ...scope, text: "studio/welcome/staging" }],
     [{ ...namespace, class_name: "WrongClass" }, scope],
     [{ ...namespace, type: "plain_text" }, scope],

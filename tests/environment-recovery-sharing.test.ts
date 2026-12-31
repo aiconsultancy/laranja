@@ -776,7 +776,7 @@ test.each([
       yield* waiting.await;
       Object.assign(bindings, { [recoveryReader]: window });
       if (fault === "binding")
-        Object.assign(bindings, { ENVIRONMENT_EPOCH: "writer" });
+        Reflect.deleteProperty(bindings, "ENVIRONMENT_SCOPE");
       let forwarded = 0;
       bindings.ENVIRONMENTS = {
         getByName: () => ({

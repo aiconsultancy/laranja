@@ -4,9 +4,9 @@ import { Effect, Schema } from "effect";
 import { current, deny, type Session } from "./authority.ts";
 import { Environment } from "./environment.ts";
 import { HistoryRow, records, started } from "./journal.ts";
-import type { TrustedBindings } from "./migration.ts";
 import { recoveryRole } from "./permissions.ts";
 import { readHistory, rebuild } from "./projection.ts";
+import type { TrustedBindings } from "./writer.ts";
 
 const sameRows = Schema.toEquivalence(Schema.Array(HistoryRow));
 const samePlan = Schema.toEquivalence(HistoryRow.fields.plan);

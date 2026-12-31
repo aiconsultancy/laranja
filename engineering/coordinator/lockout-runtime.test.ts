@@ -38,10 +38,6 @@ test(
             for (const bindings of [
               [
                 ...retained.bundle.bindings,
-                { name: "ENVIRONMENT_EPOCH", type: "plain_text", text: "1" },
-              ],
-              [
-                ...retained.bundle.bindings,
                 ...retained.bundle.bindings.filter(
                   (item) => item.name === "ENVIRONMENTS",
                 ),
@@ -123,7 +119,6 @@ test(
             expect(provider.mutations).toEqual([]);
           }),
         keys.jwks,
-        undefined,
         "hold",
         keys.issuer,
       );

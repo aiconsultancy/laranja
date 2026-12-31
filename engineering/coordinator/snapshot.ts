@@ -43,46 +43,27 @@ const sameProof = Schema.toEquivalence(
   Change.fields.action.cases.Rollback.fields.proof,
 );
 
-// One content-addressed evidence object names one release. Import
-// checked that object's proof predated the pointer. The promotion
-// command digest also pins the evidence ID, even on a later rollback.
-export function proofBindings(
-  original: typeof State.Type,
-  stages: Iterable<typeof State.Type>,
-  retained: Model,
-) {
-  const imported = new Map<
-    Proof["id"],
-    { release: Proof["release"]; before: number }
-  >();
-  for (const stage of stages) {
-    for (const [id, release] of [
-      [stage.currentEvidence, stage.current],
-      [stage.previousEvidence, stage.previous],
-    ] as const) {
-      if (!id) continue;
-      const prior = imported.get(id);
-      if (!release || (prior && prior.release !== release)) return;
-      if (!prior || stage.generation < prior.before)
-        imported.set(id, { release, before: stage.generation });
-    }
+// One content-addressed evidence object names one release. The original
+// slots predate every proof in the journal. The promotion command digest
+// also pins the evidence ID, even on a later rollback.
+export function proofBindings(original: typeof State.Type, retained: Model) {
+  const imported = new Map<Proof["id"], Proof["release"]>();
+  for (const [id, release] of [
+    [original.currentEvidence, original.current],
+    [original.previousEvidence, original.previous],
+  ] as const) {
+    if (!id) continue;
+    const prior = imported.get(id);
+    if (!release || (prior && prior !== release)) return;
+    imported.set(id, release);
   }
 
   for (const [id, release] of [
     [retained.liveEvidence, retained.live],
     [retained.previous?.evidence, retained.previous?.release],
   ] as const) {
-    if (!id) continue;
-    const prior = imported.get(id);
-    if (!prior) continue;
-    // A site outside the imported slots needed a coordinator promotion.
-    // That proof cannot predate any of the pilot stagings.
-    if (
-      !release ||
-      release !== ReleaseId.make(prior.release) ||
-      (id !== original.currentEvidence && id !== original.previousEvidence)
-    )
-      return;
+    const prior = id && imported.get(id);
+    if (prior && (!release || release !== ReleaseId.make(prior))) return;
   }
 
   const evidence = new Map<Proof["id"], Proof>();
@@ -100,8 +81,7 @@ export function proofBindings(
     if (
       (action._tag === "Rollback" && !prior && !known) ||
       (prior &&
-        (prior.release !== proof.release ||
-          proof.generation >= prior.before)) ||
+        (prior !== proof.release || proof.generation >= original.generation)) ||
       (known && !sameProof(known, proof)) ||
       (command && command !== proof.id)
     )
@@ -112,7 +92,7 @@ export function proofBindings(
   };
 }
 
-// A verified site can first be live at Import, after one switch, or
+// A verified site can first be live at the start, after one switch, or
 // after switching away and back to the same bytes with fresh evidence.
 function available(
   original: typeof State.Type,
@@ -168,7 +148,7 @@ export function possibleRollback(
   if (!retained.failed || retained.liveEvidence !== proof.id) return true;
   if (retained.previous) return available(original, retained.previous, before);
   // Otherwise the slot was consumed by a rollback and another switch
-  // failed, unless Import had no verified site to retain.
+  // failed, unless the environment started with no verified site.
   return !original.currentEvidence || proof.generation <= generation - 4;
 }
 
@@ -211,8 +191,8 @@ export function possibleSnapshot(
     (previous
       ? available(original, previous, steps - 1)
       : !initial.liveEvidence);
-  // A rollback consumes the slot. The first can restore the imported
-  // predecessor. Otherwise a site had to be live before the failed or
+  // A rollback consumes the slot. The first can restore a predecessor
+  // from the start. Otherwise a site had to be live before the failed or
   // successful switch that made it eligible for rollback.
   const rolledBack = (steps: number) =>
     !previous &&

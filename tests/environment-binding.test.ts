@@ -29,7 +29,7 @@ test("a missing environment binding cannot silently enable pilot writes or serve
   ).toBe(503);
 });
 
-test("the gateway binds the operator to its own origin, scope and trusted writer epoch", async () => {
+test("the gateway binds the operator to its own origin and scope", async () => {
   const bindings = env();
   const origin = "https://example.test";
   const check = {
@@ -51,12 +51,10 @@ test("the gateway binds the operator to its own origin, scope and trusted writer
       runner: "service:runner.access",
       changeScope: { organizationId: "studio", projectId: "welcome" },
     }),
-    ENVIRONMENT_EPOCH: "3",
     ENVIRONMENTS: {
       getByName: (scope: string) => ({
         async fetch(request: Request) {
           calls.push(scope);
-          expect(request.headers.get("X-Laranja-Epoch")).toBe("3");
           expect(request.headers.get("Cf-Access-Jwt-Assertion")).toBe(owner);
           expect(request.headers.has("Cookie")).toBe(false);
           expect(await request.json()).toEqual(check);
@@ -73,7 +71,6 @@ test("the gateway binds the operator to its own origin, scope and trusted writer
         body,
         headers: {
           "X-Laranja-Command": "1",
-          "X-Laranja-Epoch": "99",
           "Cf-Access-Jwt-Assertion": owner,
           Cookie: "theme=dark",
           "Content-Type": "application/json",

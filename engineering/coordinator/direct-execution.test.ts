@@ -267,7 +267,7 @@ for (const expires of ["Start", "Request", "Approve"] as const)
   );
 
 test(
-  "Start refuses an existing pilot, desired pointer, first manifest or origin",
+  "Start refuses an existing gateway release, desired pointer, first manifest or origin",
   rehearsal((runtime, keys) =>
     Effect.gen(function* () {
       const { owner, reviewer, send, reserve, approve, target, inspect } =

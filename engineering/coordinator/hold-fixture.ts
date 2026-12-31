@@ -6,7 +6,6 @@ import { Timestamp } from "../../src/hosts/diagnostic-contract.ts";
 import { authorize, current, deny, policyUse } from "./authority.ts";
 import { Target } from "./delivery.ts";
 import { Environment, inFlight } from "./environment.ts";
-import { orderedPolicies } from "./handover-approval.ts";
 import { recoveryClock } from "./hold-clock.ts";
 import {
   decisionKey,
@@ -21,11 +20,7 @@ import {
   Order,
   GatewayDecision,
 } from "./hold-contract.ts";
-import {
-  freshApplicationWriter,
-  gatewayReservation,
-  replayHeldApplication,
-} from "./hold-gateway.ts";
+import { gatewayReservation, replayHeldApplication } from "./hold-gateway.ts";
 import {
   applicationCheckpoint,
   canonicalControl,
@@ -37,11 +32,12 @@ import {
   verifyIncident,
 } from "./hold-reconcile.ts";
 import { recoveryHoldKey } from "./host.ts";
-import { started } from "./journal.ts";
-import { checkWriter, hasImport } from "./migration.ts";
+import { started, startedEmpty } from "./journal.ts";
 import { grant, Expiry, type Rules } from "./permissions.ts";
+import { orderedPolicies } from "./policy-order.ts";
 import { TrustedHost as Host } from "./trusted-fixture.ts";
 import { execution } from "./worker.ts";
+import { checkWriter } from "./writer.ts";
 export { TrialProvider } from "./trusted-fixture.ts";
 
 const verifyRecovery = verifier({}, "tracked");
@@ -295,7 +291,7 @@ const handleRecovery = Effect.fnUntraced(function* (
     }
   }
   if (final && !(yield* exactBody(request.body, expectedBody))) return deny();
-  yield* checkWriter(kv, bindings, request, target.scope);
+  yield* checkWriter(bindings);
   for (const record of controls) {
     const latest = yield* Effect.tryPromise({
       try: () => bindings.CONTROL.head(record.key),
@@ -333,7 +329,7 @@ const handleRecovery = Effect.fnUntraced(function* (
       if (
         Option.isNone(previous) ||
         !incident ||
-        !freshApplicationWriter(kv, hasImport(kv), bindings.HANDOVER) ||
+        !startedEmpty(kv) ||
         target.generation === 0
       )
         return deny(409);
@@ -363,15 +359,13 @@ const handleRecovery = Effect.fnUntraced(function* (
         !orderedPolicies(
           {
             prefix: [],
-            windows: times.windows,
+            windows: times,
             suffix: [
               policyUse(held.authority, held.recordedAt, held.recordedAt, [
                 { action: "GatewayRecovery", principal: operator, target },
               ]),
             ],
           },
-          [],
-          [],
           session,
         )
       )

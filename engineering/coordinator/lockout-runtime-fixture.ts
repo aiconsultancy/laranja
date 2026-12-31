@@ -161,8 +161,7 @@ export const activeGateway = Effect.fnUntraced(function* (
         class_name: "TrustedHost",
         script_name: "synthetic-coordinator",
       },
-    ]) ||
-    bundle.bindings.some((item) => item.name === "ENVIRONMENT_EPOCH")
+    ])
   )
     return yield* Effect.die("unexpected synthetic coordinator binding");
   const { address, trace } = yield* host.restartWithGateway({

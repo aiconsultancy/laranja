@@ -2,12 +2,10 @@ import { expect, test } from "bun:test";
 
 import { Clock, Effect, Schema } from "effect";
 
-import { Generation } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
 import { advance } from "./desired.ts";
 import { Scope } from "./environment.ts";
 import { identities } from "./identity-fixture.ts";
-import { rehearse } from "./migration-fixture.ts";
 import { activeCandidateKey } from "./proof.ts";
 import { withRuntime } from "./runtime.ts";
 import {
@@ -302,26 +300,6 @@ test(
               ).toEqual({ attempts: 0, switches: 0, target: null });
             }),
           keys.jwks,
-        );
-      }),
-    ),
-  30000,
-);
-
-test.each(["new", "interrupted"] as const)(
-  "an existing release moves to one fenced coordinator and back (Pause %s)",
-  (pauseMode) =>
-    Effect.runPromise(
-      Effect.gen(function* () {
-        const keys = yield* identities();
-        yield* withRuntime(
-          (host) =>
-            Effect.gen(function* () {
-              const fixture = yield* access(host, keys, Generation.make(17));
-              yield* rehearse(host, keys, fixture, pauseMode);
-            }),
-          keys.jwks,
-          scope,
         );
       }),
     ),

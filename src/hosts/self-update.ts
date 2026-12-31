@@ -57,8 +57,7 @@ const VersionMetadataBinding = Schema.Struct({
 const githubImportBinding = "GITHUB_IMPORT_TOKEN";
 const namespace = "ENVIRONMENTS";
 const scope = "ENVIRONMENT_SCOPE";
-const epoch = "ENVIRONMENT_EPOCH";
-const coordinatorNames = [namespace, scope, epoch];
+const coordinatorNames = [namespace, scope];
 const coordinatorBinding = Schema.Union([
   Schema.Struct({
     name: Schema.Literal(namespace),
@@ -73,14 +72,6 @@ const coordinatorBinding = Schema.Union([
     name: Schema.Literal(scope),
     type: Schema.Literal("plain_text"),
     text: ProductionEnvironment,
-  }),
-  Schema.Struct({
-    name: Schema.Literal(epoch),
-    type: Schema.Literal("plain_text"),
-    text: Schema.String.check(
-      Schema.isPattern(/^[1-9][0-9]{0,15}$/),
-      Schema.makeFilter((value) => Number.isSafeInteger(Number(value))),
-    ),
   }),
 ]);
 const isCoordinator = Schema.is(coordinatorBinding);
@@ -105,8 +96,7 @@ const bindings = Schema.Array(
       names.size === entries.length &&
       names.has("STORE") &&
       names.has("ACCESS_POLICY") &&
-      names.has(namespace) === names.has(scope) &&
-      (!names.has(epoch) || names.has(scope))
+      names.has(namespace) === names.has(scope)
     );
   }),
 );

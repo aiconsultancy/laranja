@@ -6,7 +6,6 @@ import { Clock, Effect, Option, Schema } from "effect";
 
 import { verifier } from "../../src/hosts/access.ts";
 import { hash } from "../../src/hosts/import-site.ts";
-import { initialState, State as Pointer } from "../../src/release/index.ts";
 import { deny } from "./authority.ts";
 import { Target } from "./delivery.ts";
 import {
@@ -15,11 +14,15 @@ import {
   type DirectIntent,
 } from "./direct-reservation.ts";
 import { Change, Environment } from "./environment.ts";
-import { currentHandover } from "./handover.ts";
 import { recoveryHoldKey } from "./host.ts";
-import { commandKey, JournalEntry, journalKey } from "./journal.ts";
-import { checkWriter, hasImport, type TrustedBindings } from "./migration.ts";
+import {
+  commandKey,
+  JournalEntry,
+  journalKey,
+  startedEmpty,
+} from "./journal.ts";
 import { decide } from "./worker.ts";
+import { checkWriter, type TrustedBindings } from "./writer.ts";
 
 export const directHold = "recovery:direct-hold";
 export const currentFolder = "direct:current";
@@ -36,8 +39,6 @@ const sameRegistration = Schema.toEquivalence(DirectRegistration);
 const entry = Schema.decodeUnknownOption(JournalEntry, strict);
 const sameCommand = Schema.toEquivalence(Change);
 const sameTarget = Schema.toEquivalence(Target);
-const pointer = Schema.decodeUnknownOption(Pointer, strict);
-const samePointer = Schema.toEquivalence(Pointer);
 
 // The target already binds policyVersion. In this isolated service each
 // version identifies one registration for the lifetime of the journal.
@@ -176,14 +177,10 @@ export function installFolder(kv: SyncKvStorage, next: Folder, first: boolean) {
 }
 
 export function directOwner(kv: SyncKvStorage) {
-  const original = pointer(kv.get("original"));
   return (
-    Option.isSome(original) &&
-    samePointer(original.value, initialState) &&
+    startedEmpty(kv) &&
     kv.get(recoveryHoldKey) === undefined &&
-    kv.get(directHold) === undefined &&
-    currentHandover(kv) === null &&
-    !hasImport(kv)
+    kv.get(directHold) === undefined
   );
 }
 
@@ -217,8 +214,6 @@ function exactJournal(kv: SyncKvStorage, decisions: readonly string[]) {
     "Start:",
     "Observe:",
     "Cancel:",
-    "handover:",
-    "migration:",
     "recovery:",
     "refresh:",
   ])
@@ -361,12 +356,7 @@ export const admitDirect = Effect.fn("coordinator.admitDirect")(function* (
   const { kv } = storage;
   const { scope } = intent.target;
   const before = stateOf(kv.get("state"));
-  if (
-    scope !== id.name ||
-    bindings.HANDOVER !== undefined ||
-    !isolated(kv) ||
-    Option.isNone(before)
-  )
+  if (scope !== id.name || !isolated(kv) || Option.isNone(before))
     return deny(409);
   const prepared = yield* prepareDirectAdmission(
     {
@@ -384,7 +374,7 @@ export const admitDirect = Effect.fn("coordinator.admitDirect")(function* (
     intent,
   );
   yield* beforeAdmission;
-  yield* checkWriter(kv, bindings, request, scope);
+  yield* checkWriter(bindings);
   const clock = yield* Clock.Clock;
   return yield* Effect.try({
     try: () =>
