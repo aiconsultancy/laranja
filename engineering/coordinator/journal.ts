@@ -90,8 +90,6 @@ export function rollbackRecovery(
     receipt.value.original !== executionEntry(kv, target)?.input.actor ||
     receipt.value.recordedAt > through ||
     receipt.value.recordedAt >= receipt.value.authority.expires ||
-    !receipt.value.original.startsWith("user:") ||
-    !receipt.value.operator.startsWith("user:") ||
     receipt.value.original === receipt.value.operator
   )
     return null;

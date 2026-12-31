@@ -586,7 +586,6 @@ function rollbackWindow(
   if (
     action._tag !== "Rollback" ||
     phase._tag === "executing" ||
-    !actor.startsWith("user:") ||
     !action.artifactVerified ||
     !rollbackProof(target.plan, action.proof, generation) ||
     kv.get(journalKey("Start", target.operation)) !== undefined ||
@@ -610,7 +609,11 @@ function rollbackWindow(
     )
       return;
   } else {
-    if (phase.observer === proof.verifier) return;
+    if (
+      phase.observer === proof.verifier ||
+      phase.observer === recovery?.operator
+    )
+      return;
     if (phase.state._tag === "recovering") {
       // A failed rollback is followed by recovery to live. A retry of
       // the same evidence must agree exactly. If we had two slots,
@@ -631,7 +634,13 @@ function rollbackWindow(
       entry.authority,
       0,
       Math.min(entry.authority.expires - 1, through),
-      [{ action: "Rollback", principal: actor, target: reserved }],
+      [
+        {
+          action: "Rollback",
+          principal: actor,
+          target: reserved,
+        },
+      ],
     ),
   ];
   if (recovery)
@@ -775,12 +784,11 @@ export function reconciliation(
   now: number,
 ) {
   const value = kv.get(reconcileKey(target));
-  if (value === undefined) return { at: since, steps: [] };
+  if (value === undefined) return { at: since, steps: [], operator: undefined };
   const saved = Option.getOrUndefined(decodeRecovery(value));
   if (
     saved &&
     sameTarget(saved.target, target) &&
-    saved.operator.startsWith("user:") &&
     !saved.authority.delegation &&
     saved.acknowledgedAt >= since &&
     saved.acknowledgedAt <= now &&
@@ -788,9 +796,19 @@ export function reconciliation(
   )
     return {
       at: saved.acknowledgedAt,
+      operator: saved.operator,
       steps: [
         policyUse(saved.authority, saved.acknowledgedAt, saved.acknowledgedAt, [
-          { action: "Cancel", principal: saved.operator, target },
+          // Human receipts predate the project check. Replay their original
+          // Cancel grant. Service receipts always required a direct role.
+          {
+            action: "Cancel",
+            direct: saved.operator.startsWith("service:")
+              ? "recovery"
+              : undefined,
+            principal: saved.operator,
+            target,
+          },
         ]),
       ],
     };
@@ -817,6 +835,7 @@ export function observationTimes(
   const settledAfter = Math.max(first.observedAt, reconciled.at);
   if (
     (latest !== first && Option.isNone(decodeRetainedReport(latest))) ||
+    first.observer === reconciled.operator ||
     !first.observer.startsWith("service:") ||
     first.observedAt < since ||
     settledAfter >= first.authority.expires ||
@@ -1045,8 +1064,10 @@ export const observation = Effect.fnUntraced(function* (
     { onExcessProperty: "error" },
   ).pipe(Effect.mapError(refused));
   const now = yield* current(bucket, session);
+  const reconciled = reconciliation(kv, target, since, now);
   if (
-    !reconciliation(kv, target, since, now) ||
+    !reconciled ||
+    reconciled.operator === principal ||
     report.observer !== principal ||
     !sameTarget(report.target, target) ||
     report.observedAt < since ||

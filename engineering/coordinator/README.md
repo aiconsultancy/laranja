@@ -171,7 +171,7 @@ The [identity adapter](identity.ts) uses the gateway’s Access verifier and iss
 | Approve | The verifier identified in the evidence, with preview access and no production Admin role. Neither delegation participant may approve. |
 | Cancel | Until execution starts, a production admin with a current grant can cancel a matching reservation even if the requester loses access. |
 | Start and Deliver for a promotion | A dedicated runner service. The [host](authority.ts) rechecks previous participants, signed expiries, delegation, policy version and [candidate bytes](proof.ts) at Start and before each external write. |
-| Rollback and Deliver for a rollback | A human with a direct production Admin grant. Ordinary Deliver stays with the initiating operator. The private procedure below covers a lost grant. |
+| Rollback and Deliver for a rollback | A person or service with a direct production Admin grant. Ordinary Deliver stays with the initiating operator. The private procedure below covers a lost grant. |
 | Observe | A separate observer service with a report matching the confirmed switch. The report must be no earlier than confirmation, no later than now and at most 30 seconds old. |
 
 Accepted commands record actor, optional delegation, assertion expiry and policy version. Tokens stay out of storage. History distinguishes actor and delegator. A retry needs current authority and the same actor and delegation to read a receipt. It cannot renew approval. Replacing the policy, even with identical contents, invalidates pending promotion approvals. A currently authorised runner may still read back a completed switch without writing again.
@@ -1205,7 +1205,7 @@ replacing the staged comparison. Never infer absence from an error.
 
 Run `bun test handover.test.ts handover-approval.test.ts reopening.test.ts trusted.test.ts` here after both frozen installs. The [integration test](migration-fixture.ts) starts with a nonempty pilot pointer at generation 16, staged HTML bundles and evidence, an equivalent desired manifest and a simulated provider serving that target. The pilot has one installation-wide R2 release key. Bind HANDOVER to exactly one organisation/project/environment in a **disposable** store.
 
-1. An operator places a [scoped instruction](migration.ts), target, nominated human, requester and independent approver in CONTROL. The approver [approves that exact order](#handover-approval). The nominated human must then authenticate with a current direct production admin grant. The private handover call does not accept a replacement snapshot in the request body. Import compares the expected and actual canonical pilot pointer, archived data and confirmed target.
+1. An operator places a [scoped instruction](migration.ts), target, nominated operator, requester and independent approver in CONTROL. The approver [approves that exact order](#handover-approval). The nominated operator must then authenticate with a current direct production admin grant. The private handover call does not accept a replacement snapshot in the request body. Import compares the expected and actual canonical pilot pointer, archived data and confirmed target.
 2. The pilot advances to generation 17 after the first comparison. A stale pause fails and the pilot keeps control. Repeat Import with the newly confirmed target. Pause fences the R2 key before committing the imported SQLite state. If the reply is lost, the stored comparison identifies the same fence after restart. A conditional replacement of the pilot release key prevents a delayed write using the former ETag. The [fence](../../src/release/internal/serving.ts) binds the R2 source version to a nested snapshot of the verified site. Only the gateway’s static serving path can use that snapshot. It checks the bundle digest on each read. A release command requires an ordinary top-level pointer and cannot use the fence as write authority.
 3. Activate checks the fence and target before enabling the coordinator. Each signed command that can change state needs the current writer epoch. Prior receipts remain readable with current authority. The [SQLite gate](handover.ts) serialises transitions with the same object that owns release decisions.
 4. Restore requires a settled, independently observed target, matching provider and desired state, and the pilot-format assets and evidence for the resulting pointer. The test stages these archive bytes separately. Close the coordinator gate before conditionally returning the key to the pilot. Preserve the latest verified generation, original snapshot and prior receipts. Reopening the pilot ends this rehearsal.
@@ -1213,6 +1213,22 @@ Run `bun test handover.test.ts handover-approval.test.ts reopening.test.ts trust
 Use the read-only Import check after an uncertain Import. For subsequent steps, reconcile before retrying the same instruction. Historical receipts cannot reactivate a writer. If the pilot wins before fencing, recheck its state and repeat the comparison. Once fenced, keep the installation paused and reconcile any change before proceeding. The rehearsal accepts a canonical initial pointer and HTML-only releases. It writes JSON with a trailing newline on restoration to distinguish an unchanged pointer from its original ETag. Never use this fixture as a live migration script. Keep the fence-aware gateway serving until Restore has put the ordinary pointer back. An older gateway cannot read the fence. A production rollout still needs verified archive transfer, a supported provider adapter and recovery from failed observations.
 
 ## Independent static rollback
+
+People and services use the same signed commands under their own identities.
+Check direct production Admin grants before upgrading. Project-bound service admins
+gain rollback, reconciliation and history access. An operation delegation
+precludes direct recovery by that agent even if the generation changes.
+The runner and observer cannot act as admins. Keep the observer separate
+from the initiating, replacement and reconciling operators across rotations.
+After a service acts, retain a coordinator that understands its receipts.
+Earlier hosts reject this history and block subsequent releases and Restore.
+Service recovery requires an explicit `changeScope`. Verify that the project
+matches the production scope before upgrading. Enabling this binding also
+requires a verified Change selection for new promotions. Reconcile, History and
+Rebuild reject anyone named as the agent for that operation, even under a
+malformed nomination naming a person. Existing human reconciliation
+receipts retain their original permission check. Run
+`bun test service-recovery.test.ts` for both paths through the production origin.
 
 Run `bun test rollback.test.ts` here. This local rehearsal calls the private [signed host](host.ts) directly. It needs a valid Access assertion, the coordinator, the archive, the provider and an independent observer. It works without the dashboard, the active preview, the Change journal or the original publisher.
 
@@ -1223,10 +1239,10 @@ Run `bun test rollback.test.ts` here. This local rehearsal calls the private [si
 
 ### If the rollback operator loses access
 
-Use the private signed host. Keep the original account revoked. Read the executing target from the accepted rollback. It must include the same scope, operation, **new** generation and complete retained plan. An expired login alone does not qualify while the original operator still has a rollback grant.
+Use the private signed host. Keep the original account revoked. Read the executing target from the accepted rollback. It must include the same scope, operation, **new** generation and complete retained plan. An expired login or conflicting delegation alone does not qualify while the original operator still holds active production Admin access.
 
 1. Check the provider and desired state. If a switch may already have reached the provider, use Reconcile below. If its outcome is uncertain, keep the writer fenced until the provider confirms the target.
-2. In the trusted `<scope>/rules` record set `rollbackRecovery` to `{ target, successor, expires }`. Use the executing target, the chosen direct human production Admin principal and a short expiry in Unix milliseconds. Preserve the rest of the rules. Only the trusted policy operator can issue this nomination.
+2. In the trusted `<scope>/rules` record set `rollbackRecovery` to `{ target, successor, expires }`. Use the executing target, the chosen direct production Admin principal and a short expiry in Unix milliseconds. Preserve the rest of the rules. Only the trusted policy operator can issue this nomination.
 3. The nominated admin sends `POST /_recovery` with `{ "action": "ResumeRollback", "target": … }`, their own Access assertion and the current writer epoch for an imported site. The coordinator checks the journal and retained proof. After reading the archive it checks the serving predecessor, desired pointer and manifest inside the final ownership and policy checks. The SQLite claim rechecks the signed session, grants and nomination. A refusal at this point leaves the claim open. An accepted claim records both operators and fences ordinary delivery for this operation. It cannot change the approved bytes or allocate another generation.
 4. After a lost reply check for a completed switch first. Reconcile a pending switch against the live target. If no dispatch was attempted, retry the same nomination and target. A recorded successor cannot be replaced by editing the nomination. After acknowledgement, an independent observer verifies the served files and signs Observe. Remove the temporary nomination once settled.
 
@@ -1238,7 +1254,7 @@ If a provider rejected the write and still serves the predecessor, Reconcile can
 
 Use the private signed host. Run `bun test reconcile.test.ts history.test.ts trusted.test.ts` here. The fault provider in the test entry point commits a switch and withholds its reply. The trusted build excludes that entry point.
 
-Send `POST /_recovery` with the signed assertion and a body containing only `action` and `target`. The target includes the exact scope, operation, **executing generation** and plan from Start or Rollback. Observe uses this same executing generation. Request, Approve, Start, Rollback and Deliver use the preceding base generation. These three actions require a current, directly granted human production admin in that scope. They share the Cancel permission check without issuing a cancellation. ResumeRollback uses the rollback permission and the nomination above. Keep recovery restricted to direct human admins if cancellation rights change.
+Send `POST /_recovery` with the signed assertion and a body containing only `action` and `target`. The target includes the exact scope, operation, **executing generation** and plan from Start or Rollback. Observe uses this same executing generation. Request, Approve, Start, Rollback and Deliver use the preceding base generation. These three actions require a current, directly granted production admin in that scope. They share the Cancel permission check without issuing a cancellation. ResumeRollback uses the rollback permission and the nomination above. Keep recovery restricted to direct admins if cancellation rights change.
 
 | Action | Evidence required | Result |
 | --- | --- | --- |
@@ -1290,7 +1306,7 @@ This separate check emits a negative report only if **every sample** in a fresh 
 
 Persistent HTTP errors, redirects and varying files still leave the release in flight. There is no automatic rollback.
 
-On success, check the target and negative result against the reviewed decision, then use the same trusted publisher and signed Observe procedure above. If the report expires, repeat the measurement. Check the failed receipt before a separately authorised direct human Admin starts [independent static rollback](#independent-static-rollback). The observer cannot request rollback. Verify the retained files under the new generation with the ordinary observer. This procedure cannot recover a missing archive or a disputed provider switch.
+On success, check the target and negative result against the reviewed decision, then use the same trusted publisher and signed Observe procedure above. If the report expires, repeat the measurement. Check the failed receipt before a separately authorised direct Admin starts [independent static rollback](#independent-static-rollback). The currently assigned observer cannot request rollback. Verify the retained files under the new generation with the ordinary observer. This procedure cannot recover a missing archive or a disputed provider switch.
 
 ## Production clients
 

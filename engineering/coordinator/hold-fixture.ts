@@ -131,7 +131,7 @@ function dispatch(
     decision.recordedAt < hold.recordedAt ||
     decision.recordedAt > recordedAt ||
     decision.authority.expires <= recordedAt ||
-    !grant(rules, approver, "Rollback", target, recordedAt)
+    !grant(rules, approver, "GatewayRecovery", target, recordedAt)
   )
     return deny();
   const expires = Expiry.make(
@@ -208,6 +208,7 @@ const handleRecovery = Effect.fnUntraced(function* (
   ).pipe(Effect.provideService(Clock.Clock, verification.clock));
   const { principal: actor, authority, rules } = session;
   if (
+    !actor.startsWith("user:") ||
     (path === "/_approve-recovery" ? actor === operator : actor !== operator) ||
     authority.policyVersion !== policyVersion
   )
@@ -365,7 +366,7 @@ const handleRecovery = Effect.fnUntraced(function* (
             windows: times.windows,
             suffix: [
               policyUse(held.authority, held.recordedAt, held.recordedAt, [
-                { action: "Rollback", principal: operator, target },
+                { action: "GatewayRecovery", principal: operator, target },
               ]),
             ],
           },
@@ -383,7 +384,7 @@ const handleRecovery = Effect.fnUntraced(function* (
       !verification.validAt(session.sessionActiveAt, checkedAt, recordedAt) ||
       recordedAt >= authority.expires ||
       recordedAt >= order.expires ||
-      !grant(rules, actor, "Rollback", target, recordedAt)
+      !grant(rules, actor, "GatewayRecovery", target, recordedAt)
     )
       return deny();
     if (saved !== undefined) {
@@ -403,7 +404,7 @@ const handleRecovery = Effect.fnUntraced(function* (
           Option.isNone(savedHold) ||
           !sameHold(savedHold.value, previous.value) ||
           recordedAt >= previous.value.authority.expires ||
-          !grant(rules, operator, "Rollback", target, recordedAt)
+          !grant(rules, operator, "GatewayRecovery", target, recordedAt)
         )
           return deny();
         if (!gateway) return deny(409);

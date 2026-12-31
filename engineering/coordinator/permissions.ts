@@ -41,6 +41,7 @@ export const Rules = Schema.Struct({
 
 type Action =
   | "Request"
+  | "GatewayRecovery"
   | "Rollback"
   | "Approve"
   | "Start"
@@ -98,9 +99,9 @@ function matchesProject(
   );
 }
 
-// A handover is always direct. A nomination still reserves that agent
-// for the operation when the target generation changes.
-export function directHandover(
+// A nomination reserves the agent for the operation and precludes
+// direct authority even when the target generation changes.
+export function directRole(
   rules: typeof Rules.Type,
   principal: typeof Principal.Type,
   target: typeof Target.Type,
@@ -110,6 +111,19 @@ export function directHandover(
     !rules.delegations.some(
       (row) => row.agent === principal && row.operation === target.operation,
     )
+  );
+}
+
+// Service recovery needs an explicit production project. Existing human
+// installations can predate project bindings.
+export function recoveryRole(
+  rules: typeof Rules.Type,
+  principal: typeof Principal.Type,
+  target: typeof Target.Type,
+) {
+  return (
+    (principal.startsWith("user:") || rules.policy.changeScope !== undefined) &&
+    directRole(rules, principal, target)
   );
 }
 
@@ -158,14 +172,16 @@ export function grant(
   const result = { principal };
 
   if (
+    action === "GatewayRecovery" ||
     action === "Rollback" ||
     (action === "Deliver" && isRollback(target.plan))
   ) {
-    if (!matchesProject(policy, target)) return;
-    return principal.startsWith("user:") &&
-      !isRunner &&
-      !isObserver &&
-      grants.some(admin)
+    if (isRunner || isObserver || !grants.some(admin)) return;
+    // Keep the original human Rollback and gateway checks for existing journals.
+    if (principal.startsWith("user:"))
+      return matchesProject(policy, target) ? result : undefined;
+    return action !== "GatewayRecovery" &&
+      recoveryRole(rules, principal, target)
       ? result
       : undefined;
   }
@@ -225,7 +241,7 @@ export function grant(
 // historical verifier, not an approver under the rollback policy.
 type Actor = typeof Principal.Type;
 export type RequiredGrant = {
-  readonly handover?: true;
+  readonly direct?: "handover" | "recovery" | undefined;
   readonly principal: Actor;
   readonly target: typeof Target.Type;
 } & (
@@ -234,7 +250,7 @@ export type RequiredGrant = {
       action: "Rollback";
       replacing?: { actor: Actor; reserved: typeof Target.Type };
     }
-  | { action: "Approve" | "Start" | "Observe" | "Cancel" }
+  | { action: "Approve" | "Start" | "Observe" | "Cancel" | "GatewayRecovery" }
 );
 const sameTarget = Schema.toEquivalence(Target);
 const sameDelegation = Schema.toEquivalence(Schema.UndefinedOr(Delegation));
@@ -248,7 +264,9 @@ export function possibleGrant(
   through: number,
 ) {
   const { principal, target, action } = required;
-  if (required.handover && !directHandover(rules, principal, target))
+  if (required.direct === "handover" && !directRole(rules, principal, target))
+    return false;
+  if (required.direct === "recovery" && !recoveryRole(rules, principal, target))
     return false;
   let at = from;
   if (action === "Rollback" && required.replacing) {
@@ -262,7 +280,7 @@ export function possibleGrant(
       return false;
     // A prior executor can become ineligible under unchanged rules by
     // expiring. A later retry by the same successor needs a fresh grant.
-    if (grant(rules, actor, "Rollback", reserved, at)) {
+    if (grant(rules, actor, "Cancel", reserved, at)) {
       const row = rules.expiries.find((entry) => entry.principal === actor);
       if (!row || row.expires > through) return false;
       at = row.expires;
@@ -343,7 +361,9 @@ export function compatibleGrants(facts: readonly GrantFact[]) {
     if (
       facts.some(
         ({ required }) =>
-          required.handover &&
+          (required.direct ||
+            (required.action === "Rollback" &&
+              required.principal.startsWith("service:"))) &&
           required.principal === nomination.agent &&
           required.target.operation === nomination.operation,
       )

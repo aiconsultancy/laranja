@@ -28,7 +28,7 @@ const rows = Effect.fnUntraced(function* (response: Response) {
 });
 
 test(
-  "history and reconstruction require a current human admin and the exact journalled target",
+  "history and reconstruction require a current direct admin and the exact journalled target",
   () =>
     Effect.runPromise(
       Effect.gen(function* () {
@@ -109,6 +109,16 @@ test(
                   }),
                 )).status,
               ).toBe(403);
+              yield* configure({
+                ...rules,
+                delegations: rules.delegations.map((row) => ({
+                  ...row,
+                  agent: human,
+                  generation: live.generation,
+                })),
+              });
+              expect(yield* denied(human, "History")).toBe(403);
+              expect(yield* denied(human, "Rebuild")).toBe(403);
               yield* configure({ ...rules, revoked: [human] });
               expect(yield* denied(human, "History")).toBe(403);
               expect(yield* denied(human, "Rebuild")).toBe(403);
@@ -116,6 +126,7 @@ test(
                 ...rules,
                 policy: {
                   ...rules.policy,
+                  changeScope: { organizationId: "example", projectId: "app" },
                   members: [
                     ...rules.policy.members,
                     { principal: agent, team: "ops" },

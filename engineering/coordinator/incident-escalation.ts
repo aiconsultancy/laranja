@@ -255,7 +255,7 @@ function corroborated(snapshot: Escalation, window: JournalWindow) {
   if (used.size !== candidates.size) return false;
   const suffix = [
     policyUse(authority, recordedAt, recordedAt, [
-      { action: "Rollback", principal: actor, target },
+      { action: "GatewayRecovery", principal: actor, target },
     ]),
   ];
   // All times are known. Supply the exact sequence rather than inferring
@@ -288,6 +288,8 @@ function appliedExecution(kv: JournalReader, snapshot: Escalation) {
     Option.isNone(applied) ||
     !sameTarget(applied.value, target) ||
     !inFlight(state.value) ||
+    // dispatchChecks binds this actor to the original or replacement executor.
+    snapshot.dispatch.actor === observer ||
     state.value.executor === observer ||
     state.value.verifier === observer ||
     (state.value._tag === "executing" &&
@@ -377,9 +379,9 @@ function eligible(
     operator !== approver &&
     backup !== operator &&
     backup !== approver &&
-    grant(rules, approver, "Rollback", target, now) &&
-    grant(rules, operator, "Rollback", target, now) &&
-    grant(rules, backup, "Rollback", target, now) &&
+    grant(rules, approver, "GatewayRecovery", target, now) &&
+    grant(rules, operator, "GatewayRecovery", target, now) &&
+    grant(rules, backup, "GatewayRecovery", target, now) &&
     grantsFor(rules.policy, backup).some(
       (row) => row.team === team && row.production === "Admin",
     )

@@ -328,8 +328,14 @@ export function clientWindow(
     Timestamp.make(expires),
     (now) =>
       freshConfirmation(confirmation, now) &&
-      !!grant(controls.rules, order.operator, "Rollback", target, now) &&
-      !!grant(controls.rules, decision.approver, "Rollback", target, now),
+      !!grant(controls.rules, order.operator, "GatewayRecovery", target, now) &&
+      !!grant(
+        controls.rules,
+        decision.approver,
+        "GatewayRecovery",
+        target,
+        now,
+      ),
   );
   const active = (sessionExpiry = expires) => {
     // Expiring one caller must not invalidate the operator's evidence.
