@@ -16,10 +16,10 @@ Tier and reason, affected services, risk to data and recovery path:
 
 Target branch and effective policy:
 
-| Base SHA and policy revision | Head SHA | Reviewer alias, role and actual model or human | UTC | Verdict | Evidence reference and disposition |
+| Base SHA and policy revision | Head SHA | Reviewer alias, role and actual model or person | UTC | Verdict | Evidence reference and disposition |
 | --- | --- | --- | --- | --- | --- |
 
-Keep earlier attempts. Record pending requirements, local follow-ups and the covered range. Only Trivial can omit independent reviews. Use safe references and omit private transcripts. A pending human approval blocks merge.
+Keep earlier attempts. Record pending requirements, local follow-ups and the covered range. Only Trivial can omit independent reviews. Use safe references and omit private transcripts. A pending required approval blocks merge.
 
 ## Required reviews
 

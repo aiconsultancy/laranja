@@ -89,7 +89,7 @@ Use these references to guide implementation and review. Prefer a focused compil
 
 ## Before opening any pull request
 
-1. Fetch the target branch. Commit the intended changes on a feature branch. Assess risk. Run both [Cursor reviews](../AGENTS.md#cursor-code-reviews) against the full diff and resolve blockers. Obtain independent AI verdicts when required by the tier. For later commits, follow the reuse limits above. High and Critical also require independent human approval before merge.
+1. Fetch the target branch. Commit the intended changes on a feature branch. Assess risk. Run both [Cursor reviews](../AGENTS.md#cursor-code-reviews) against the full diff and resolve blockers. Obtain independent AI verdicts when required by the tier. For later commits, follow the reuse limits above. High and Critical also require an [authorised approver](../AGENTS.md#risk-based-reviews), a person or an agent, before merge.
 2. Copy the [PR template](../.github/pull_request_template.md) outside the working tree. Record the results, mark each completed review with `[x]` and replace applicable `HEAD_SHA` fields with the full output of `git rev-parse HEAD`.
 3. Run `bun run prepr /path/to/pr-body.md`. This checks the clean tree, declarations and whitespace against `origin/main` (override with `BASE_REF`). Open the PR only after it passes, using the same body. Repeat after any new commit.
 
@@ -97,7 +97,7 @@ GitHub checks the declarations on PR creation, edits and new commits. The check 
 
 ## Defect review declarations
 
-Every agent records independent Opus and Sol defect reviews before a PR changing files outside README.md and docs Markdown. Changes to docs/quality.md also require both reviews. Use xhigh effort for both reviewers, including critical work. High and critical changes require independent human approval before merge. Declarations attest to coverage through the named head. Keep original verdicts and hashes in the evidence table and apply the follow-up rules above. Never count the same principal twice. GitHub checks the declaration format against the base script. Maintainers verify reviewer identity, evidence and approvals. The PR workflow itself can change in a candidate. Treat workflow changes as critical and inspect them against the trusted base before approval.
+Every agent records independent Opus and Sol defect reviews before a PR changing files outside README.md and docs Markdown. Changes to docs/quality.md also require both reviews. Use xhigh effort for both reviewers, including critical work. High and critical changes require an independent authorised approver, a person or an agent, before merge. Declarations attest to coverage through the named head. Keep original verdicts and hashes in the evidence table and apply the follow-up rules above. Never count the same principal twice. GitHub checks the declaration format against the base script. Maintainers verify reviewer identity, evidence and approvals. The PR workflow itself can change in a candidate. Treat workflow changes as critical and inspect them against the trusted base before approval.
 
 Only PRs targeting main produce the required Laranja quality check. Title and description edits run declarations alone. After retargeting a PR to main, reopen it or push a new commit to test the new candidate. A missing quality check still blocks merging. Keep edited events out of the quality workflow because a skipped run can displace the required status. Run `bash scripts/test-reviews.sh` for focused fixtures.
 

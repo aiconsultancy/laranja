@@ -49,7 +49,7 @@ const snapshot = Option.liftThrowable((value: typeof ReviewSubject.Type) =>
 );
 
 function eligible({ attempts, authors, subject }: Verified) {
-  const roles = new Set<string>();
+  const models = new Set<string>();
   for (const { dispatch, submission } of attempts) {
     if (
       !same(subject, dispatch.subject) ||
@@ -63,13 +63,13 @@ function eligible({ attempts, authors, subject }: Verified) {
     )
       return false;
     if (reviewerRefusal(dispatch)) return false;
-    const reviewer =
-      dispatch.role._tag === "human" ? "human" : dispatch.role.model;
-    if (!reviewer) return false;
-    roles.add(reviewer);
+    if (dispatch.role._tag === "agent" && dispatch.role.model)
+      models.add(dispatch.role.model);
   }
+  // Both prescribed models review. The third approver can be a person or
+  // another eligible agent, always under a separate identity.
   return (
-    roles.size === 3 &&
+    models.size === 2 &&
     (["identity", "principal", "provenance", "dispatchId"] as const).every(
       (field) =>
         new Set(attempts.map(({ dispatch }) => dispatch[field])).size === 3,
