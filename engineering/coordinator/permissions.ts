@@ -101,7 +101,7 @@ function matchesProject(
 
 // A nomination reserves the agent for the operation and precludes
 // direct authority even when the target generation changes.
-export function directRole(
+function directRole(
   rules: typeof Rules.Type,
   principal: typeof Principal.Type,
   target: typeof Target.Type,
@@ -241,7 +241,7 @@ export function grant(
 // historical verifier, not an approver under the rollback policy.
 type Actor = typeof Principal.Type;
 export type RequiredGrant = {
-  readonly direct?: "handover" | "recovery" | undefined;
+  readonly direct?: "recovery" | undefined;
   readonly principal: Actor;
   readonly target: typeof Target.Type;
 } & (
@@ -264,8 +264,6 @@ export function possibleGrant(
   through: number,
 ) {
   const { principal, target, action } = required;
-  if (required.direct === "handover" && !directRole(rules, principal, target))
-    return false;
   if (required.direct === "recovery" && !recoveryRole(rules, principal, target))
     return false;
   let at = from;

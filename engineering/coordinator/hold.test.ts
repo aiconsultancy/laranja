@@ -78,7 +78,7 @@ test.each(["pending", "healthy", "failed", "reserved", "approved", "untimed"])(
               const stage = (value: unknown) =>
                 put(scope + "/recovery-hold", value);
               const hold = (value: unknown = order, who: string = human) =>
-                post(who, value, scope, undefined, "/_hold");
+                post(who, value, scope, "/_hold");
               yield* stage(order);
               expect((yield* hold()).status).toBe(409);
               expect(yield* status(runner, "Deliver")).toBe(200);
@@ -203,11 +203,7 @@ test.each(["pending", "healthy", "failed", "reserved", "approved", "untimed"])(
               for (const path of [
                 "/_environment",
                 "/_status",
-                "/_import-status",
                 "/_recovery",
-                "/_handover",
-                "/_handover-approval",
-                "/_handover-receipt",
                 "/_platform",
                 "/_observation",
                 "/other",
@@ -217,18 +213,11 @@ test.each(["pending", "healthy", "failed", "reserved", "approved", "untimed"])(
                     agent,
                     { action: "Request", target },
                     scope,
-                    undefined,
                     path,
                   )).status,
                 ).toBe(409);
               }
-              const serving = yield* post(
-                agent,
-                {},
-                scope,
-                undefined,
-                "/_serving",
-              );
+              const serving = yield* post(agent, {}, scope, "/_serving");
               expect(serving.status).toBe(200);
               expect(
                 yield* Effect.promise<unknown>(() => serving.json()),
@@ -239,7 +228,6 @@ test.each(["pending", "healthy", "failed", "reserved", "approved", "untimed"])(
               });
             }),
           keys.jwks,
-          undefined,
           phase === "untimed" ? "untimed-hold" : "hold",
         );
       }),

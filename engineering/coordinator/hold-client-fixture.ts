@@ -94,7 +94,6 @@ const read = Effect.fnUntraced(function* (
     request.method !== "POST" ||
     request.redirect !== "manual" ||
     request.url !== "https://coordinator.invalid/_environment" ||
-    request.headers.has("X-Laranja-Epoch") ||
     scope !== query.target.scope
   )
     return unavailable();
@@ -233,7 +232,6 @@ const failures = [
   "malformed",
   "bom",
   "namespace",
-  "epoch",
   "marker",
   "handoff",
   "withdrawn",
@@ -496,7 +494,6 @@ export const bindClients = Effect.fnUntraced(function* (
       bound[recoveryReader] === window &&
       bound.ENVIRONMENTS === namespace &&
       bound.ENVIRONMENT_SCOPE === target.scope &&
-      bound.ENVIRONMENT_EPOCH === undefined &&
       bound.ACCESS_POLICY === policy;
     if (!matches) refuse();
     return matches;
@@ -568,14 +565,12 @@ export const bindClients = Effect.fnUntraced(function* (
     function* (
       path: "/p/project" | "/p/environment" | "/p/mcp",
       body?: unknown,
-      fault?: "namespace" | "epoch" | "marker" | "rpc" | "drift" | "withdrawn",
+      fault?: "namespace" | "marker" | "rpc" | "drift" | "withdrawn",
     ) {
       if (!current()) return new Response(null, { status: 503 });
       // The local host rechecks binding loss before calling the gateway.
       if (fault === "namespace")
         Reflect.deleteProperty(bindings, "ENVIRONMENTS");
-      if (fault === "epoch")
-        Object.assign(bindings, { ENVIRONMENT_EPOCH: "writer" });
       const upstream = yield* call(path, body, token, fault !== "marker");
       const response = yield* corruptReply(upstream, fault);
       if (fault === "withdrawn") refuse();
@@ -917,16 +912,11 @@ export const bindClients = Effect.fnUntraced(function* (
       withheld();
       return;
     }
-    if (
-      handoffFault === "namespace" ||
-      handoffFault === "epoch" ||
-      handoffFault === "marker"
-    ) {
+    if (handoffFault === "namespace" || handoffFault === "marker") {
       const before = statuses.length;
       const rejected = yield* post("/p/project", command, handoffFault);
       expect(rejected.status).toBe(handoffFault === "marker" ? 403 : 503);
       bindings.ENVIRONMENTS = namespace;
-      Reflect.deleteProperty(bindings, "ENVIRONMENT_EPOCH");
       expect(statuses).toHaveLength(before);
       withheld();
       return;

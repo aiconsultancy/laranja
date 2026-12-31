@@ -2,8 +2,8 @@ import type { DurableObjectState, R2Bucket } from "@cloudflare/workers-types";
 import { Effect } from "effect";
 
 import { TrustedHost as Host } from "./host.ts";
-import type { TrustedBindings } from "./migration.ts";
 import { readOrigin, applyOrigin } from "./static-origin.ts";
+import type { TrustedBindings } from "./writer.ts";
 
 export class TrustedHost extends Host {
   constructor(

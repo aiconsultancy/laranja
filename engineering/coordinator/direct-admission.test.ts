@@ -140,7 +140,7 @@ test(
       expect((yield* send(owner, stale)).status).toBe(403);
       expect(yield* inspect).toEqual(initial);
       const bucket = yield* runtime.bucket;
-      yield* Effect.promise(() => bucket.put("release", "existing pilot"));
+      yield* Effect.promise(() => bucket.put("release", "gateway release"));
       expect((yield* send(owner, reserve)).status).toBe(409);
       expect(yield* inspect).toEqual(initial);
       yield* Effect.promise(() => bucket.delete("release"));
@@ -360,7 +360,7 @@ test(
         "pending",
         "applied",
         "refresh:other",
-        "handover:receipt:1",
+        "unknown:record",
       ]);
       expect((yield* send(owner, reserve)).status).toBe(200);
       yield* refuse(reviewer, approve, [

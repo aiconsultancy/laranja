@@ -14,11 +14,9 @@ import {
   Semaphore,
 } from "effect";
 import {
-  CoreHeaders,
   Miniflare,
   convertV4MiniflareOptions,
   Response as MiniflareResponse,
-  fetch as miniflareFetch,
   type V4WorkerOptions,
 } from "miniflare";
 
@@ -53,12 +51,6 @@ export class CoordinatorRuntimeError extends Schema.TaggedError<CoordinatorRunti
     cause: Schema.Defect(),
   },
 ) {}
-
-interface OperatorRelay {
-  readonly channel: "admin" | "approval" | "import-status" | "receipt";
-  readonly origin: string;
-  readonly orderDigest: string;
-}
 
 type Admission = Pick<RecoveryWindow, "close" | "active" | "observeAbort"> & {
   // Check binding identity only. The window samples grant freshness itself
@@ -104,13 +96,6 @@ export interface CoordinatorRuntime {
     { address: URL; trace: () => unknown[] },
     CoordinatorRuntimeError
   >;
-  readonly restartWithRelay: (
-    relay: OperatorRelay,
-  ) => Effect.Effect<void, CoordinatorRuntimeError>;
-  readonly operatorRequest: (
-    url: string,
-    headers: Record<string, string>,
-  ) => Effect.Effect<MiniflareResponse, CoordinatorRuntimeError>;
 }
 
 function attempt<A>(
@@ -493,7 +478,6 @@ export const admissionFaults = [
   "still future",
   "orphan before approval",
   "noninitial writer",
-  "orphan import",
   "stray reconciliation",
 ] as const;
 export type HoldFault =
@@ -538,7 +522,7 @@ const binding = "ENVIRONMENT";
 const coordinator = "coordinator";
 const compatibilityDate = "2026-01-01";
 
-// The offline public listener has no handover or status surface of its own.
+// The offline public listener has no status surface of its own.
 const unmatched: V4WorkerOptions = {
   name: "unmatched",
   modules: true,
@@ -550,7 +534,6 @@ const boot = Effect.fn("coordinatorRuntime.boot")(function* (
   script: string,
   directory: string,
   jwks: string | undefined,
-  handoverScope: typeof Scope.Type | undefined,
   profile: Profile | undefined,
   issuer: string,
   relay?: V4WorkerOptions,
@@ -566,10 +549,7 @@ const boot = Effect.fn("coordinatorRuntime.boot")(function* (
     compatibilityDate,
     compatibilityFlags: ["nodejs_compat"],
     r2Buckets: origin ? ["STORE", "CONTROL", "PROVIDER"] : ["STORE", "CONTROL"],
-    bindings: {
-      ...(handoverScope ? { HANDOVER: handoverScope } : {}),
-      ...(fault ? { HOLD_FAULT: fault } : {}),
-    },
+    bindings: fault ? { HOLD_FAULT: fault } : {},
     serviceBindings:
       relay?.name === "gateway"
         ? {
@@ -621,7 +601,6 @@ const boot = Effect.fn("coordinatorRuntime.boot")(function* (
 export function withRuntime<A, E, R>(
   use: (runtime: CoordinatorRuntime) => Effect.Effect<A, E, R>,
   jwks?: string,
-  handoverScope?: typeof Scope.Type,
   profile?: Profile,
   issuer = fixtureIssuer,
 ): Effect.Effect<A, E | CoordinatorRuntimeError, R> {
@@ -639,7 +618,6 @@ export function withRuntime<A, E, R>(
         originScript ?? script,
         directory,
         jwks,
-        handoverScope,
         originScript ? "origin" : profile,
         issuer,
         relay,
@@ -654,32 +632,6 @@ export function withRuntime<A, E, R>(
           yield* ScopedRef.set(active, open(relay, originScript));
         }).pipe(Effect.uninterruptible),
       );
-    const restartWithRelay = Effect.fnUntraced(function* (
-      relay: OperatorRelay,
-    ) {
-      if (handoverScope === undefined || jwks === undefined)
-        return yield* CoordinatorRuntimeError.make({
-          phase: "boot",
-          cause: "An operator relay requires a signed handover scope",
-        });
-      const relayScript = yield* bundle(`./${relay.channel}-channel.ts`);
-      yield* restart({
-        name: relay.channel,
-        modules: true,
-        script: relayScript,
-        compatibilityDate,
-        routes: [relay.origin + "/p/coordinator-" + relay.channel],
-        bindings: {
-          SITE_ORIGIN: relay.origin,
-          ENVIRONMENT_SCOPE: handoverScope,
-          ORDER_DIGEST: relay.orderDigest,
-        },
-        durableObjects: {
-          ENVIRONMENTS: { className: "TrustedHost", scriptName: coordinator },
-        },
-        outboundService: () => new MiniflareResponse(null, { status: 403 }),
-      });
-    });
     const resources = Effect.gen(function* () {
       const current = yield* ScopedRef.get(active);
       if (Option.isNone(current))
@@ -719,25 +671,6 @@ export function withRuntime<A, E, R>(
         });
         const { runtime, trace } = yield* resources;
         return { address: yield* attempt("boot", () => runtime.ready), trace };
-      }),
-      restartWithRelay,
-      operatorRequest: Effect.fnUntraced(function* (url, headers) {
-        const { runtime } = yield* resources;
-        const listener = new URL(
-          yield* attempt("request", () => runtime.ready),
-        );
-        const site = new URL(url);
-        listener.pathname = site.pathname;
-        listener.search = site.search;
-        // Connect only to loopback while preserving the operator's exact URL.
-        return yield* attempt("request", (signal) =>
-          miniflareFetch(listener, {
-            method: "POST",
-            headers: { ...headers, [CoreHeaders.ORIGINAL_URL]: url },
-            redirect: "manual",
-            signal,
-          }),
-        );
       }),
       origin: resources.pipe(
         Effect.flatMap(({ runtime }) =>

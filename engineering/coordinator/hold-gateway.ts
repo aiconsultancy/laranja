@@ -22,7 +22,6 @@ import {
 } from "./authority.ts";
 import type { Target } from "./delivery.ts";
 import { Scope, inFlight, type Environment } from "./environment.ts";
-import { currentHandover } from "./handover.ts";
 import {
   GatewayGeneration,
   GatewayReservation,
@@ -41,18 +40,9 @@ import {
 const original = Schema.decodeUnknownOption(State, {
   onExcessProperty: "error",
 });
-export function freshApplicationWriter(
-  kv: Parameters<typeof currentHandover>[0],
-  imported: boolean,
-  handover: string | undefined,
-) {
-  return (
-    !imported &&
-    handover === undefined &&
-    currentHandover(kv) === null &&
-    Option.exists(original(kv.get("original")), (value) =>
-      Schema.toEquivalence(State)(value, initialState),
-    )
+export function freshApplicationWriter(kv: Pick<JournalReader, "get">) {
+  return Option.exists(original(kv.get("original")), (value) =>
+    Schema.toEquivalence(State)(value, initialState),
   );
 }
 
@@ -113,10 +103,7 @@ export function replayHeldApplication(
     )
   )
     return;
-  // A fresh writer has no handover or migration history at all.
   for (const prefix of [
-    "handover:",
-    "migration:",
     "recovery:reconcile:",
     "recovery:resume-rollback:",
     "refresh:",

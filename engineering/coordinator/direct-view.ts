@@ -11,9 +11,9 @@ import { directRequest, matchesDirect } from "./direct-reservation.ts";
 import { recoveryClock } from "./hold-clock.ts";
 import { authenticatedActor } from "./identity.ts";
 import { JournalEntry, journalKey, records } from "./journal.ts";
-import { checkWriter, type TrustedBindings } from "./migration.ts";
 import { active } from "./permissions.ts";
 import { confirmed } from "./worker.ts";
+import { checkWriter, type TrustedBindings } from "./writer.ts";
 
 const strict = { onExcessProperty: "error" } as const;
 const applied = Schema.decodeUnknownOption(Target, strict);
@@ -23,7 +23,7 @@ const verifyReader = verifier({}, "tracked");
 const unavailable = () => deny(503);
 
 // The host serialises this read with the same direct writer. No selected
-// site or pilot fallback. Only an acknowledged first delivery has this view.
+// site fallback. Only an acknowledged first delivery has this view.
 export const directView = Effect.fn("coordinator.directView")(function* (
   ctx: DurableObjectState,
   bindings: TrustedBindings,
@@ -33,7 +33,7 @@ export const directView = Effect.fn("coordinator.directView")(function* (
 ) {
   const { kv } = ctx.storage;
   const live = applied(kv.get("applied"));
-  if (Option.isNone(live) || bindings.HANDOVER !== undefined) return deny();
+  if (Option.isNone(live)) return deny();
   const target = live.value;
   const { scope, generation, operation, plan } = target;
   const key = journalKey("Observe", operation);
@@ -90,7 +90,7 @@ export const directView = Effect.fn("coordinator.directView")(function* (
       !sameTarget({ ...target, generation: original.generation }, original)
     )
       return unavailable();
-    yield* checkWriter(kv, bindings, request, scope);
+    yield* checkWriter(bindings);
     if (
       !(yield* confirmed(bindings, target).pipe(Effect.mapError(unavailable)))
     )

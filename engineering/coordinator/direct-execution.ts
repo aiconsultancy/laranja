@@ -23,9 +23,9 @@ import {
 import { Change, Environment } from "./environment.ts";
 import { authenticatedActor } from "./identity.ts";
 import { Authority, commandKey } from "./journal.ts";
-import { checkWriter, type TrustedBindings } from "./migration.ts";
 import { grant } from "./permissions.ts";
 import { decide, deliver, execution } from "./worker.ts";
+import { checkWriter, type TrustedBindings } from "./writer.ts";
 
 export const DirectExecution = Schema.Struct({
   action: Schema.Literals(["Start", "Deliver"]),
@@ -87,7 +87,6 @@ export const executeDirect = Effect.fn("coordinator.executeDirect")(
     if (
       ctx.id.name !== scope ||
       target.generation !== 0 ||
-      bindings.HANDOVER !== undefined ||
       request.method !== "POST"
     )
       return deny();
@@ -190,7 +189,7 @@ export const executeDirect = Effect.fn("coordinator.executeDirect")(
       if (!authorized()) return yield* Effect.fail(deny());
       yield* confirmDirect(bindings.STORE, folder, authorized);
       yield* inspect;
-      yield* checkWriter(kv, bindings, request, scope);
+      yield* checkWriter(bindings);
       if (!authorized()) return yield* Effect.fail(deny());
     });
     yield* recheck();

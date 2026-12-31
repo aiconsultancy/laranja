@@ -37,16 +37,12 @@ import {
 } from "./authority.ts";
 import { Target } from "./delivery.ts";
 import { Generation, isRollback } from "./environment.ts";
-import { idlePointer } from "./handover.ts";
 import { Authority, JournalEntry, journalKey, started } from "./journal.ts";
-import {
-  checkWriter,
-  switchJournal,
-  type TrustedBindings,
-} from "./migration.ts";
 import { active, Delegation, grant, Rules } from "./permissions.ts";
 import { verifyCandidate } from "./proof.ts";
+import { settledRelease } from "./timeline.ts";
 import { confirmed } from "./worker.ts";
+import { checkWriter, switchJournal, type TrustedBindings } from "./writer.ts";
 
 const strict = { onExcessProperty: "error" } as const;
 const conflict = () => deny(409);
@@ -65,15 +61,11 @@ const Preflight = Schema.Union([
 
 function settled(ctx: DurableObjectState) {
   const { kv } = ctx.storage;
-  const applied = kv.get("applied");
+  const applied = settledRelease(kv);
   if (
-    kv.get("dispatch") !== true ||
-    !Schema.is(Target)(applied) ||
+    !applied ||
     applied.scope !== ctx.id.name ||
-    applied.generation === 0 ||
-    !applied.plan.evidence ||
     isRollback(applied.plan) ||
-    !idlePointer(kv, applied.scope) ||
     !started(kv, applied)
   )
     return;
@@ -264,12 +256,7 @@ export const platformPreflight = Effect.fn("coordinator.platformPreflight")(
       return deny(409);
     if (activation.kind !== input.kind) return deny(409);
 
-    const writer = checkWriter(
-      ctx.storage.kv,
-      bindings,
-      request,
-      applied.scope,
-    );
+    const writer = checkWriter(bindings);
     yield* writer;
     const { expected, approved, recheck } = yield* selectedRelease(
       ctx,

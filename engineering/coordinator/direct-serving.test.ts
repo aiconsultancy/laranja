@@ -109,8 +109,6 @@ test(
         "/_status",
         "/_observation",
         "/_platform",
-        "/_handover",
-        "/_import-status",
         "/_environment",
         "/_serving?rev=1",
         "/_recovery",
@@ -144,7 +142,7 @@ test(
       const bytes = yield* Effect.promise(() => store.get(file.key));
       if (!bytes) return yield* Effect.die("missing direct assets");
       const original = yield* Effect.promise(() => bytes.text());
-      // An unscoped pilot object cannot steer a direct service.
+      // An unscoped gateway release cannot steer a direct service.
       yield* Effect.promise(() =>
         store.put("assets/" + target.plan.release, "{}"),
       );

@@ -339,7 +339,7 @@ test("journalled authority carries the exact policy version without tokens", () 
     }),
   ));
 
-test("an operation nomination precludes direct handover and rollback across generations and policy replacement", () => {
+test("an operation nomination precludes direct recovery and rollback across generations and policy replacement", () => {
   const original = decodeTarget(target);
   strictEqual(original._tag, "Some");
   const next = decodeTarget({ ...target, generation: target.generation + 1 });
@@ -356,12 +356,12 @@ test("an operation nomination precludes direct handover and rollback across gene
       delegation: expectedDelegation.value,
     },
   };
-  for (const action of ["Cancel", "Approve", "Rollback"] as const) {
+  for (const action of ["Cancel", "Rollback"] as const) {
     const required = {
       action,
       target: next.value,
       principal: agent,
-      direct: action === "Rollback" ? undefined : "handover",
+      direct: action === "Rollback" ? undefined : "recovery",
     } satisfies GrantFact["required"];
     const direct = { ...interval, required };
     expect(compatibleGrants([direct])).toBe(true);

@@ -21,14 +21,14 @@ import {
   rollbackRecovery,
   started,
 } from "./journal.ts";
-import {
-  afterPredecessor,
-  switchJournal,
-  checkWriter,
-  type TrustedBindings,
-} from "./migration.ts";
 import { recoveryRole } from "./permissions.ts";
 import { confirmed, execution } from "./worker.ts";
+import {
+  afterPredecessor,
+  checkWriter,
+  switchJournal,
+  type TrustedBindings,
+} from "./writer.ts";
 
 const sameTarget = Schema.toEquivalence(Target);
 const strict = { onExcessProperty: "error" } as const;
@@ -62,7 +62,6 @@ function acknowledgement(kv: SyncKvStorage, target: typeof Target.Type) {
 export const reconcile = Effect.fnUntraced(function* (
   ctx: DurableObjectState,
   bindings: TrustedBindings,
-  request: Request,
   session: Session,
 ) {
   const { storage } = ctx;
@@ -116,7 +115,7 @@ export const reconcile = Effect.fnUntraced(function* (
 
   if (!(yield* confirmed(bindings, target))) return deny(409);
   const checked = yield* current(bindings.CONTROL, session, {
-    writer: checkWriter(kv, bindings, request, scope),
+    writer: checkWriter(bindings),
     started: before,
   });
   if (ack.applied && ack.since > checked) return deny(409);

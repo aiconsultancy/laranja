@@ -131,7 +131,7 @@ The [object](worker.ts) uses the aggregate’s synchronous prediction and reply 
 
 The snapshot and seed contain only plain data. Introduce explicit storage codecs before adding transformed fields. Time is fixed to match the prediction fixtures. Use a trusted clock before making time-based decisions. SQLite records the accepted commands in order for projection rebuilds.
 
-This adapter lets us seed the pilot’s static snapshot directly. The pinned Domain Cloudflare host imports events, and the aggregate has no legacy seed event. Reassess the adapter when testing that host with the required providers and receipt retention. Keep the restart cases for either implementation.
+The pinned Domain Cloudflare host imports events, and the aggregate has no legacy seed event. Reassess the adapter when testing that host with the required providers and receipt retention. Keep the restart cases for either implementation.
 
 The harness supplies the seed and already resolved facts, including grants, proof and observations. It has no public handler, live credentials or connection to a deployment account. Keep these test messages private. Before serving clients, authenticate each caller and resolve current authority and evidence independently, including permission to retrieve prior receipts.
 
@@ -141,7 +141,7 @@ The [trusted entry point](trusted.ts) binds the [signed host](host.ts) to a priv
 
 Run `bun test static-origin.test.ts selected.test.ts` here for competing writes, interrupted confirmation and signed delivery across restart. The other rehearsals use an instrumented [SQLite fixture](trial-provider.ts) excluded from the trusted build.
 
-Before Import, independently verify the pilot’s current bytes and receipt, then stage matching desired and origin records in isolation while the pilot owns writes. Stop on any mismatch. Follow the [writer handover](#writer-handover) and retain independent recovery. Building the module does not provision these resources or transfer authority.
+[Start an environment](#start-an-environment) with this bucket empty. Building the module does not provision these resources or transfer authority.
 
 ## Interrupted delivery and history
 
@@ -163,7 +163,7 @@ The tests call delivery and rebuild explicitly. They serialise short operations 
 
 Run `bun test identity.test.ts permissions.test.ts proof.test.ts trusted.test.ts desired.test.ts projection.test.ts`. The [signed host](host.ts) starts with an empty environment. The harness binds it **instead of** the fixture host. A caller submits an action and target (scope, operation, base generation and plan). Observation uses the executing generation. The host rejects caller-supplied actors, grant flags, health, seeds and interruption controls.
 
-The [identity adapter](identity.ts) uses the gateway’s Access verifier and issuer-scoped remote key cache. The issuer and audience come from trusted rules. Cloudflare signing key rotation uses the issuer’s certificate endpoint. Missing keys or a failed verification deny the command. Only the local harness intercepts the synthetic issuer’s certificate request. The test operator supplies scoped policy, current import, archived evidence, HTML and independent observation through a separate local R2 binding. Only this fixture operator can change those inputs. The operator asserts the delegation and the report. The human does not create the delegation through this protocol. The observer authenticates to ask the host to accept the report. The host uses its own clock. Each participant needs a current, unrevoked grant with an expiry.
+The [identity adapter](identity.ts) uses the gateway’s Access verifier and issuer-scoped remote key cache. The issuer and audience come from trusted rules. Cloudflare signing key rotation uses the issuer’s certificate endpoint. Missing keys or a failed verification deny the command. Only the local harness intercepts the synthetic issuer’s certificate request. The test operator supplies scoped policy, archived evidence, HTML and independent observation through a separate local R2 binding. Only this fixture operator can change those inputs. The operator asserts the delegation and the report. The human does not create the delegation through this protocol. The observer authenticates to ask the host to accept the report. The host uses its own clock. Each participant needs a current, unrevoked grant with an expiry.
 
 | Action | Required authority |
 | --- | --- |
@@ -180,7 +180,7 @@ Before each desired write, Deliver checks that the provider still serves the rec
 
 Before a new Start or Rollback, the host checks the applied record against the provider, desired pointer and current manifest. For a first Start the origin and pointer must be empty. The next manifest must be absent or match the exact execution bytes, including the operation ID. A conflict leaves a promotion cancellable and a rollback unreserved. The environment view checks the same records and the recovery archive before offering Rollback. An unavailable offer does not hide recorded history.
 
-The [restart cases](trusted.test.ts) exercise two teams, revocation after approval and after Start, changed evidence, a withdrawn grant after the desired pointer and an independent observation. A denied write after Start leaves execution open for reconciliation. This includes a signed approval expiring between the pointer and the switch. The private model returns refusals as a reason in the response body. Check the decision as well as the HTTP status. A check cannot recall an in-flight write or atomically lock policy, R2 and a provider together. Production needs a trusted importer and observer, bounded calls, reconciliation of blocked executions and a fenced handover. This trial has no public route or production authority.
+The [restart cases](trusted.test.ts) exercise two teams, revocation after approval and after Start, changed evidence, a withdrawn grant after the desired pointer and an independent observation. A denied write after Start leaves execution open for reconciliation. This includes a signed approval expiring between the pointer and the switch. The private model returns refusals as a reason in the response body. Check the decision as well as the HTTP status. A check cannot recall an in-flight write or atomically lock policy, R2 and a provider together. Production needs a trusted observer, bounded calls and reconciliation of blocked executions. This trial has no public route or production authority.
 
 ## Selected site delivery
 
@@ -188,1029 +188,44 @@ Run `bun test selected.test.ts` here. The test uses an isolated R2 store with th
 
 For a policy with `changeScope`, the target must match that organisation and project in production. CONTROL holds the trusted nomination, compatibility decision and time-limited permissions. STORE holds the original evidence, Change journal, active receipt, ticket, reservation and HTML/CSS bundle. The host checks these at reservation, approval, start and before each external write. A saved decision cannot override a changed selection or withdrawn grant. The test checks the desired pointer, one provider switch, the observation and the same plan on every rebuilt D1 row. Recovery verifies retained bytes and proof after a source move. This test does not dispatch a rollback.
 
-Use a fresh store with one release writer. The gateway still records previews and Change decisions. A release pointer appearing there blocks new delivery. The check cannot lock out another process. The handover below covers the unscoped fixture. The unscoped HTML fixture remains for isolated decision tests.
+Use a fresh store with one release writer. The gateway still records previews and Change decisions. A release pointer appearing there blocks new delivery. The check cannot lock out another process. The unscoped HTML fixture remains for isolated decision tests.
 
-## Check Access before writer handover
+## Start an environment
 
-Before seeding PROVIDER, use `access-probe.ts` as a temporary, separate Worker.
+An environment starts empty. There is nothing to import and no other writer to
+take over from. The first signed Request creates the journal at generation zero.
+
+1. Give the environment its own STORE, CONTROL and PROVIDER buckets, with no
+   `release` object in STORE. The coordinator refuses to write with a 409 if it
+   finds one, because the gateway would then own releases too.
+2. Create `<scope>/rules` in CONTROL with the installation policy, the observer
+   and an expiry for each principal. People and agents use the same roles.
+3. [Check Access](#check-access) with each identity.
+4. Set `ENVIRONMENTS` and `ENVIRONMENT_SCOPE` on the gateway. It then refuses
+   direct promotion and rollback and serves the coordinator's confirmed target.
+5. Ship a release through Request, Approve, Start, Deliver and Observe.
+
+To replace an existing site, publish it again as the first release of a new
+environment and move the route once it has been observed. Keep the old gateway
+and its bucket until then. Moving the route back is the recovery path.
+
+Run `bun test trusted.test.ts selected.test.ts writer-admission.test.ts` here.
+
+### Check Access
+
+Use `access-probe.ts` as a temporary, separate Worker before the first release.
 Bind `ENVIRONMENTS` to the private signed TrustedHost namespace and pin
 `SITE_ORIGIN` and `ENVIRONMENT_SCOPE` to the installation and production scope.
 Use only an unused exact `/p/coordinator-check` route covered by the existing
 Access application. Disable workers.dev, preview URLs, logs and other triggers.
-Keep the pilot serving and writing throughout.
 
-Reserve exclusive access to the rules key through cleanup. Confirm anonymous
-traffic meets Access and each test identity reaches the existing identity
-endpoint as itself. With the rules key absent, an operator
-must fail closed. Create `<scope>/rules` in CONTROL only if absent, using
-the installation policy, the separate observer, short expiries for the test
-principals and no delegations. Send GET requests with each caller's own Access
-credentials. Expect 204 for an authorised operator and 403 for the grantless
-observer. Require an empty, no-store probe response. A denial from Access
-itself is inconclusive. The probe forwards only the Access assertion to signed status.
-It returns no state. A 503 includes unavailable or non-initial state.
-A pass proves a permitted read of generation zero. It cannot prove successful
-import, independent observation or authority to write.
-
-Remove only the rules object created for this check, after verifying its
-version. Confirm the operator loses access, remove the exact route and
-temporary Worker and check the pilot again. Stop on concurrent changes.
-A staged provider without an applied acknowledgement can return 503 before
-authorisation, so complete this check before staging the provider.
-
-## Handover approval
-
-Import, Pause, Activate and Restore each need at least two independent identities.
-Agree the roles before storing it, because any edit changes its digest. The
-example below is spaced for reading. Store the exact compact text that
-`JSON.stringify` writes. Any other form cannot be approved, because a repeated
-key could show the approver a different order from the one that runs.
-
-~~~json
-{
-  "operator": "user:operator",
-  "instruction": { "_tag": "Pause", "scope": "example/app/production", "epoch": 1 },
-  "target": {
-    "scope": "example/app/production",
-    "operation": "example-release",
-    "generation": 17,
-    "plan": { "kind": "static", "id": "…", "release": "…", "evidence": "…" }
-  },
-  "approval": { "requester": "user:requester", "approver": "user:approver" }
-}
-~~~
-
-| Role | Must currently hold | Does |
-| --- | --- | --- |
-| Requester | A direct Request grant. The operator can also be the requester. | Asks for the step. |
-| Approver | A direct Approve grant, so a listed verifier with preview access and no production Admin role. Cannot be the requester or the operator. | Signs off on the exact order under their own identity. |
-| Operator | A direct production Admin grant. | Runs the approved order. |
-
-For new orders, name the operator as requester. Approval permits a future
-request. The operator authenticates that request by submitting the exact
-approved digest. No request is attributed to the operator by approval alone.
-This pairing is required whenever a service participates. The operator then
-needs preview access and production Admin in the same team. That role also
-permits normal Request and Cancel. Limit its scope and duration. Earlier all-human
-orders may still name a separate requester by nomination.
-
-Each role accepts a person or service with its own Access identity and
-direct grant. Keep approval credentials independent of the operator and
-requester. The runner, observer and delegated authority are ineligible.
-Naming an approver in the order is not approval.
-
-Before upgrading, close any active relays and check the direct grants of
-existing services. Review prior role assignments across policy versions.
-A service previously assigned as runner, observer or delegate can change roles
-when rules are replaced. Keep approval custody independent across changes.
-Confirm the configured project matches the production
-scope before upgrading with no promotion in flight. A mismatch blocks every
-step including Restore, ordinary Import inspection and delivery under the
-same handover rules. Replacing rules invalidates pending authority.
-Keep the order and rules under exclusive custody. Use
-a compatible recovery build once a service participates because earlier
-builds cannot validate that history. Do not downgrade after a service
-execution or service Restore attempt. Older coordinators can block further releases, Restore and reads. Unsigned legacy Imports retain their
-original human operator. Run `bun test ./signed-handover.test.ts` for the
-unattended rehearsal including receipt reads and Restore.
-
-1. Set the short-lived rules first. Replacing the rules, even with identical
-   contents, ends every approval given under the old ones.
-2. [Store the order](#nominated-admin-channel) and give the approver its exact
-   text and digest.
-3. Deploy the separate [approval relay](approval-channel.ts) with the same
-   pinned binding, scope, origin and order digest as the Admin relay below.
-   Expose only the exact `/p/coordinator-approval` route, with the same
-   restrictions.
-4. The approver checks the step, environment, epoch, target and identities. They
-   calculate the SHA-256 digest from the exact text they reviewed and send that
-   value using their own Access identity. Do not rely on a digest somebody else sent.
-5. Remove the approval route and relay. The operator then uses the Admin relay
-   with the same order.
-
-~~~sh
-cloudflared access curl "$site/p/coordinator-approval" -X POST -H "Content-Length: 0" -H "X-Laranja-Order: $digest"
-~~~
-
-A `200` returns the order digest, step, approver and the time the approver’s
-login ends, in Unix milliseconds. The approval lasts until then unless the
-rules end it sooner. The [coordinator](handover-approval.ts) stores the
-approval with the order and the approver’s authority. It changes nothing else.
-It checks the approval before a step starts and again before each write.
-
-**If the approval reply is lost**, the approval may or may not be stored. No
-step has run. The same approver repeats the same request. An identical decision
-in the same millisecond returns its receipt without writing. A replacement,
-including a renewal after expiry, must follow every retained decision for
-that order. This includes the execution, Restore attempts and the confirmed
-reopening, even for a backup order. Preserve damaged records for independent
-reconciliation. On a conflict, verify the clock before retrying. Check the
-approver’s login and grants, the rules, the order version and that the stored
-text is compact JSON with no trailing newline.
-
-A later approval cannot resolve contradictory records. Before a renewal
-or transition, Restore checks each order named by the retained attempts or
-confirmation. Restore saves the closing order and checked R2 fence version
-in the SQLite transaction that closes the coordinator. Even before the
-first reopening attempt, a replacement version with identical bytes
-blocks approval, inspection and submission, including a new backup order.
-Preserve the records and reconcile them independently.
-
-Earlier rehearsal builds saved just the closing order digest or only the
-unique Restore execution. With no saved attempt or confirmation, renewal,
-inspection and retry require the expected unstamped R2 marker. A closing
-approval alone cannot corroborate a stamp. These builds first recorded the
-fence version at the first reopening attempt. Verify custody and the original
-version independently before resuming an older Restore. The coordinator
-cannot detect an identical replacement across restarts before that attempt.
-Keep the compatible recovery build available throughout handover.
-
-Before closing the coordinator or reopening the pilot, Restore replays
-the application journal with the same timing checks as receipt inspection.
-An earlier writer can lack signed Pause or Activate approvals.
-The retained transitions and release decisions must still agree. A policy
-version cannot return after another version has replaced it.
-Matching timestamps for one order must name the same decision.
-An attempt stamp cannot appear twice. Preserve the journal and reconcile a
-conflict before retrying. Run `bun test ./handover-renewal.test.ts` here.
-
-**If an approval lapses during a step**, the step stops as it does when the
-operator loses access. The pilot may already be fenced with neither side able
-to write. If the requester or approver lost access, correct the rules first.
-Replace the Admin relay with the approval relay, have the approver renew the
-same order, then restore the Admin relay and have the operator repeat it.
-
-**The last check admits each write.** Import, Pause, Activate and Restore
-compare the desired records and serving target again after reading proof.
-Pause checks the source version after rechecking approval, before writing
-the fence. Pause, Activate and Restore check the unstamped fence and its
-R2 version after proof and approval checks. Restore repeats that check
-before reopening the pilot. The rules and the release pointer are
-separate R2 objects. A revocation that lands while an admitted write is in
-flight cannot cancel it. Pause can then leave the pilot fenced with no writer.
-It cannot leave two. For an urgent revocation replace the rules first, then stop
-the relay, wait for outstanding requests and compare R2 with SQLite. For a
-planned change let requests finish first.
-
-**While its approval is current, an order can be repeated.** One approval of an
-Import stages at most one R2 version of the pilot. Staging another version
-under the same order requires a strictly later approval, even if the pilot
-published identical bytes. After the latest completed Pause, Activate or
-Restore, the same order returns its original receipt, even once a newer
-release has started. A saved receipt must match the complete transition
-chain and current SQLite gate. A completed Pause or Activate also needs
-the R2 fence intact, including on a retry under a replacement order.
-
-**Do not publish a pilot release until Restore returns 200 and SQLite
-confirms the reopening.** An open R2 pointer alone is insufficient. Restore
-reopens the pilot once. The coordinator saves the approval and fence version
-before writing to R2. It stamps the object with the approval. If the reply
-or confirmation is lost, compare R2, SQLite and the provider’s observed
-target, then repeat the order. The stamp identifies the winning approval.
-
-Any other write removes the stamp, including a later pilot release. If the
-reopening was not confirmed first, losing the stamp can permanently prevent
-confirmation. The order then returns 409 and the outcome stays unknown.
-The same happens if somebody fenced the pilot again. Once a reopening is
-confirmed, no order can write another.
-
-**To close the pilot again, write a new fence.** Do this only while the pilot
-is open after Restore.
-
-1. Hold pilot releases, stop the relay and wait for outstanding requests.
-2. Read the R2 `release` object. Save it with its metadata and ETag.
-3. If it holds a fence, stop. The pilot is already closed. Never wrap that
-   pointer again, because the fence from Pause can hold an older release than
-   the one Restore returns. If that original fence is still there, repeat the
-   order. Otherwise reconcile by hand as described below.
-4. Confirm that SQLite has committed Restore. Encode the pointer you just read
-   with [`encodeFence`](../../src/release/index.ts) and a version that has never
-   been used, such as `recovery-` and a random ID.
-5. Write the fence with `If-Match` set to the saved ETag. If R2 refuses, start
-   again from step 2. Never write it unconditionally.
-
-The pilot keeps serving that release and accepts no new one. Never put the
-original fence back. R2 compares content, so a Restore already in flight could
-overwrite an identical copy. It cannot overwrite a new version.
-
-**If the outcome stays unknown, reconcile it by hand.** Keep the relay stopped
-and pilot releases on hold. Save the R2 object with its metadata and the
-coordinator’s storage as evidence. A surviving `approval` value starts with the
-digest of the order that reopened the pilot.
-
-No order can reopen a replaced fence. That needs a manual write, approved by
-somebody other than the person who makes it.
-
-1. Confirm that SQLite holds the Restore receipt and blocks new coordinator releases.
-2. Account for every held, failed or timed-out pilot release, fence write and
-   Restore attempt. A manual write can bring back an ETag that a delayed one
-   still expects.
-3. Choose the pointer whose generation, release digest and evidence match both
-   the provider and the latest verified release. It is the one inside the
-   current fence or, if the pilot has published nothing since Restore, the one
-   in the Restore receipt. Prove that from independently saved object copies,
-   metadata and operator records. Check `previous` and `previousEvidence`
-   against those independent records too, including when either is absent.
-   Do not assume R2 retains earlier versions.
-   A missing stamp proves nothing. If neither pointer matches or the history
-   is unclear, leave the pilot fenced and escalate.
-4. Write that pointer as compact JSON followed by one newline, with `If-Match`
-   set to the current fence’s ETag. If R2 refuses, stop.
-
-**Before a live Pause**, rehearse [read-only receipt inspection](#inspect-a-saved-handover-receipt)
-through a reviewed private binding. Keep the executable relay closed during
-inspection. Confirm each nominated operator can sign in as a direct Admin.
-Losing that login or grant removes access to that operator’s receipts.
-A backup approver cannot take over inspection.
-
-Count distinct executed Import orders before Pause. Inspection can check
-64 executions and the coordinator keeps them permanently. At most 61 Import
-digests leave room for Pause, Activate and Restore. If the count is higher
-or uncertain, keep the pilot in control and escalate without deleting records.
-
-Choose and rehearse a tool that sends `If-Match` for conditional
-writes. Retain the exact bytes and digest of each order before replacing it,
-including any backup orders. Save the R2 `release` bytes, version, ETag and
-any approval stamp before Pause and immediately before and after each later
-replacement. Recheck after a lost reply. Keep these records independently.
-Before Pause, arrange to retain the coordinator’s SQLite records throughout
-the handover, including the release journal, acknowledgement time
-(`appliedAt`), recovery decisions, original Observe and any refresh.
-
-While Restore is unresolved, inspect and save the receipt and reopening
-evidence **before each approval renewal**. The approval reply omits
-`approvedAt`. It cannot reconstruct a stamp. A renewal can displace the
-last evidence needed to return the stamps.
-
-An older Import may have staged the source before execution records existed.
-Retain the [Import status](#check-an-uncertain-import), the original order
-and the matching R2 and provider evidence before Pause. Status alone cannot
-prove who staged the source. If the history is uncertain, leave the pilot
-in control and escalate. Never repeat an uncertain Import or rewrite its
-record to fill the gap.
-
-**The coordinator records what each approval admitted.** It keeps the approval
-behind the latest Import staging, each SQLite transition and the R2 write that
-reopens the pilot. Renewing an approval does not replace the record of a
-transition or the reopening. The approval that admitted Pause’s R2 fence is not
-recorded separately.
-
-**Arrange a backup approver before Pause.** Restore also needs a second person.
-Give the backup a verifier grant and an expiry that covers the whole window. If
-the first approver is unavailable, store a new order that names the backup.
-Without an approver, a paused installation cannot use this route to restore.
-
-An older order without `approval` can only be inspected with the Import check
-below. Nobody can approve or run it. Resolve its outcome before issuing
-any new order.
-
-The coordinator compares identities. Before granting roles, confirm that the
-operator, requester and approver accounts belong to the intended participants.
-
-### Inspect a saved handover receipt
-
-Hold releases, close the approval and execution relays and drain outstanding
-requests. Retain every original order and its digest, including orders naming a
-backup approver. To inspect Pause, Activate or Restore, copy the exact order
-that committed the SQLite transition to `<scope>/handover-receipt` in CONTROL.
-If the committing order is uncertain, inspect the retained copies for that
-step one at a time. A 409 is inconclusive, even if another order succeeded.
-Never restore an executable order to `<scope>/handover` just to inspect it.
-For Import use the [separate check](#check-an-uncertain-import).
-
-Keep exclusive control of the inspection key from creation through cleanup.
-Create it only if absent, record its version and check the version again
-before deleting it. A check followed by a delete is not atomic. If the
-version changes or exclusive control is lost, stop without deleting it.
-
-The original nominated operator needs a current direct production Admin grant
-and their own Access login. Through the private TrustedHost binding for that
-scope, send an empty `POST /_handover-receipt` with the signed
-`Cf-Access-Jwt-Assertion` and the original digest in `X-Laranja-Order`.
-Inspection checks the current order copy and rules again before returning.
-It neither needs nor renews an approval. Keep the assertion out of logs.
-
-For an isolated rehearsal, run `bun test ./receipt-channel.test.ts ./admin-channel.test.ts`
-in this directory. The [temporary reader](receipt-channel.ts) takes the same
-two headers on an empty non-browser `POST /p/coordinator-receipt`. Use a
-separate bundle with one pinned `SITE_ORIGIN`, `ENVIRONMENT_SCOPE` and
-`ORDER_DIGEST`, and the private `ENVIRONMENTS` binding to that TrustedHost.
-Keep the normal Access application in front of it. The caller cannot select
-another operation. The reader sends only the assertion and order header.
-It preserves the checked 200 or the explicit 409 warnings below. Denials
-by the coordinator, empty conflicts, timeouts and unexpected replies return
-an empty 503. They give no evidence of what happened. A timeout does not
-cancel outstanding coordinator work. Drain it before removing controls.
-
-This test uses synthetic sign-ins and local storage. It installs no route.
-Before live use, independently verify the deployment and bindings, measure
-the history scan under the five-second relay timeout and rehearse denial
-and removal. Keep the reader private, temporary and exclusive to the
-approved inspection. Close it and verify denial before releasing the
-inspection key. Keep execution and approval closed throughout.
-
-Compare the returned order digest, approval time, instruction, epoch, phase
-and pointer with your records. Pause and Activate receipts may be historical.
-The coordinator checks the chain of SQLite receipts up to the current gate.
-A 200 requires an Import execution with the same instruction and target.
-Older stagings may have left no execution. A successful response cannot
-establish that the retained list includes every Import or pilot label.
-Executions do not record the R2 version or ETag. If identical bytes were
-staged twice, inspection cannot establish which approval staged a particular
-version. A staged generation cannot exceed the final Import generation.
-Each generation must name one manifest target and one pilot pointer across
-stagings. Evidence IDs must agree on release and proof. Among retained
-coordinator proofs, a promotion command digest must name one evidence ID.
-Every rollback to coordinator-promoted evidence needs the exact Request
-proof, including the verifier and base generation. An imported target
-can predate the journal. Its proof must agree with the staged release and
-predate every staging that used it. Import does not verify the pilot manifest’s plan ID against that digest.
-The reply does not verify the current serving target. For pending or
-confirmed Restore attempts, inspection compares the retained evidence
-with R2 as described below.
-
-After a coordinator delivery, inspection needs `appliedAt` and the matching
-Observe once the operation settles. A pending observation stays readable.
-While the imported pointer is still applied, a retained Start must be the
-one executing promotion, even when it reuses the pilot operation label.
-A refresh cannot replace a missing or invalid original report. After Restore,
-an advanced target needs a healthy result. Inspection replays the signed
-journal from the imported pointer through the same release model, comparing
-each position and reply, the count, the applied target and the final
-snapshot. Missing, duplicate or unindexed decisions prevent a successful read.
-
-Earlier acknowledgement times were overwritten. The reader checks the
-remaining time bounds on both successful and failed switches. Settlement
-must precede the next admission, including later cancelled attempts.
-Each cancellation needs its signed Request, any approval and the Admin
-cancellation. The Admin may have used a replacement policy.
-
-A refresh can follow the next Start but must precede dispatch. Promotion
-dispatch requires the original policy and grants. Rollback may use new
-rules, but a retained takeover must name the actual rollback operator.
-If one policy spans rollback dispatch through a renewal, Reconcile,
-Observe or inspection, the dispatcher must have been eligible under those rules.
-These checks allow events in the same millisecond. Inspection cannot
-recover replaced grants, authenticate archived bytes or detect a wholesale
-replacement with consistent history. The reader checks auxiliary records
-attached to relevant switches. It does not inventory every unrelated key.
-
-Work grows linearly with retained rows. Inspection reads keys in fixed
-pages, retains policy uses and proof bindings, and tracks cancelled
-operation IDs until the generation advances. The 64-row projection limit
-does not truncate inspection. Measure the longest history and maximum
-cancellations per generation against the host budget
-before using this synchronous check on a live coordinator.
-
-Creating a direct seed requires empty coordinator storage and no pilot
-pointer. Orphaned handover executions and transition receipts also block
-direct delivery after Start, even if a legacy Restore has no closing digest.
-Preserve those records and reconcile the existing writer before retrying. The first accepted
-Request stores its seed and reservation together. A refusal leaves an empty
-installation eligible for a later signed Import.
-
-Secure independent exclusive operator custody for every admission and
-mutation, including handover, recovery and work on an older seed. Drain
-outstanding writes and fence competing writers. Keep writer ownership,
-the candidate, evidence, selection and CONTROL policy stable through
-each SQLite commit and external mutation. During Import, hold the pilot
-pointer stable while comparing and staging it. A new R2 version during
-proof verification stops staging even when the bytes are identical.
-
-A signed Import execution must retain its matching approval, including
-after replacement. Keep independent copies. A missing approval requires
-reconciliation. Never convert an incomplete signed staging to legacy data.
-For a versioned Restore close, the coordinator saves the full attempt
-history with the winner, even for one attempt. The same transaction
-records the count on the close. Once recorded, the count requires a
-matching confirmation for renewal, readback and retry. A versioned close without that
-count still accepts a full competing history of at least two attempts.
-A bare winner on a versioned close cannot prove that no earlier attempts
-were lost. Preserve the records and reconcile independently before
-upgrading. Never remove the version or substitute a guessed count.
-
-Superseded attempts without independent confirmation can leave inspection inconclusive
-even after a different attempt succeeds. This includes repeated renewals
-of the same Restore order. Check R2 and the operator records.
-Before writing R2, Restore checks that SQLite can store the full
-confirmation for any possible winner. A capacity failure leaves the
-fence and earlier attempts intact. Preserve the journal and reconcile
-independently. Never remove attempts to make room.
-
-An earlier writer may already have reopened R2 before this capacity check
-existed. For a legacy close with competing attempts, confirmation stores
-the fence version, zero-based winner position and ordered approvals in
-one SQLite tuple. The winner occupies its original position only. The
-reader also accepts old winner-only records for legacy closes without a
-version. Such records cannot establish earlier attempts. The preflight
-uses the actual confirmation format for the close being retried. Earlier
-readers cannot interpret the tuple or the new versioned closing record.
-Before upgrade or rollback, verify the recovery reader against the retained
-records. Run `bun test ./restore-legacy.test.ts` here. Before hosting, measure
-the maximum number of renewed attempts as well as long release journals.
-Checking a full confirmation for each possible winner takes quadratic
-work as the number of attempts grows. Before hosting, verify the host
-persists SQLite attempts before sending R2 writes and pending deliveries
-before sending provider switches. Test a crash during each external call.
-These offline restarts happen between calls. If the confirmation
-transaction fails after R2 reopens, the signed host returns 503. Keep
-writes paused, inspect the stamp and retained attempts, and retry the
-exact order under the same controls. A matching stamp lets the retry
-confirm without a second R2 write.
-
-Keep a trusted, nondecreasing clock across requests and restarts. A new
-acknowledgement must never predate the preceding accepted observation or
-its refresh. Signed delivery and reconciliation check the preceding
-generation and its evidence. Reconcile a missing or contradictory record
-independently before retrying. Approval renewals check retained decisions
-for the same order. Keep the clock continuous across different orders too, including
-a backup Restore. If the clock moves backwards, suspend writes and
-reconcile stored times before resuming. Signed inspection and frozen
-conversion can refuse a contradictory timeline.
-
-For each new Request, Approve, Start and Rollback, the coordinator checks
-ownership before proof verification and again between two CONTROL version
-checks. Start and Rollback sample the provider, desired pointer and next
-manifest after proof verification, inside that final policy window. The
-coordinator samples time after the last external read and again inside
-SQLite. The signed session, grants and any required promotion proof must
-still be valid at that sample. Exact receipt retries remain read-only.
-Signed handover transitions also check the operator session, exact stored
-approval and all three grants inside SQLite. Pause checks them immediately
-before its conditional R2 write too. If Pause expires after the R2
-fence lands, keep it in place and resume with the approved order. Restore
-checks authority before recording a reopening attempt and again when
-confirming it in SQLite. An expiry after the pilot write can leave a
-stamped but unconfirmed reopening. Inspect it before retrying the order.
-Cancel, Observe and observation refresh check their own session and grant
-inside SQLite. These three commands check ownership once before the decision,
-so keep the writer stable through commit. Cancel needs no promotion proof.
-Observation reports must still be within the 30-second window at that sample.
-Observe checks the acknowledged switch and replays both release slots
-before settlement. Refresh and health projection check the original signed
-observation against reconciliation. A later report cannot extend the
-original deadline for acknowledging that switch.
-
-The environment object serializes signed commands and SQLite journal
-updates for that environment. Its lock does not cover the provider, the
-Change writer, R2 or CONTROL publishers. Hold the external provider fence
-through admission, delivery and acknowledgement. Keep the desired pointer,
-manifests, Change selection and controls stable except for the admitted
-writes. Platform preflight checks writer ownership and the exact activation,
-approval and policy versions after the final selection lookup. Keep those
-records and runner status stable through the independent updater's action.
-R2 and SQLite cannot commit atomically. Repeated reads cannot establish
-exclusive custody or prevent a delayed publication. If custody is uncertain,
-stop and reconcile the actual writer independently.
-
-Use fresh coordinator operation IDs. Some providers reserve each switch
-label, even though a static origin compares generations. Before Request,
-Rollback, Approve or Start, the signed coordinator checks the final Import
-source (including legacy sources) and earlier executed Import orders. It
-refuses a known collision with 409. An unused approval does not reserve a
-label. While the acknowledgement still names the imported generation, it
-must agree with the source.
-
-Each new signed staging transaction saves the distinct executed Import order
-digests under `executed` in `migration:executed-imports`. Its `legacy`
-field retains an independent copy of the exact superseded unsigned
-source or explicit `null` when none exists. The index, sources and
-execution commit together. Renewing the same order consumes one entry.
-Back up this key and compare it with the signed executions and independent
-records.
-A missing or inconsistent index on a signed history blocks restaging, a new
-Pause, Activate and new Request, Rollback, Approve and Start admissions.
-A landed Pause can still finish, and Restore keeps its independent checks.
-Read-only diagnosis remains available. A surviving index that disagrees
-with a readable signed history gives a partial 409 receipt marked
-`importExecution: "unverified"`. Older receipts without this key can
-still attest the retained decisions. They cannot establish completeness.
-
-**Do not install on a signed history that predates this index**, including
-an earlier rehearsal with a bare digest array. Preserve the complete
-snapshot. A successful receipt alone cannot establish compatibility.
-An installation without a usable index may lose Rollback after a failed
-observation when Restore is also unavailable. The running writer never
-fills in a missing index from local rows. Arrange a separately reviewed adoption or
-keep a compatible writer under exclusive custody. If the index and all executions are lost,
-a surviving `migration:current-import` still blocks new releases and Rollback.
-Deliver and ResumeRollback require readable Import reservations before
-new writes, even after Start. Acknowledging an already confirmed switch
-and Restore retain their independent checks. Losing all three records can
-resemble a pre-approval source.
-Never infer such a source from uncertain custody. The separately pinned
-conversion for oversized histories below has its own reservation format.
-
-When a signed Import replaces a source staged before execution records,
-the same transaction saves the earlier source once under
-`migration:legacy-source`. Its label stays reserved. It proves no approval
-and grants no authority. A successful signed receipt for a later Import
-does not attest that legacy staging. The coordinator cannot recover earlier
-stages already overwritten by old versions. Keep this key in backups. An unreadable
-source blocks replacement. Keep the pilot authoritative before fencing and
-escalate for independent reconciliation.
-
-Import reserves three slots in the signed receipt reader's 64-execution
-budget for Pause, Activate and Restore. A 62nd distinct Import execution
-returns 409 without replacing the staged source. A renewed approval of
-the same order can reuse its slot. In a trusted coordinator export, count
-the keys with prefix `handover:execution:` before fencing. Count every
-row, including renewals stored under a different digest. Exclude unused
-`handover:approval:` rows. Alert well before 61. If the pilot
-advances again and a new order is needed at capacity, automated transfer
-cannot continue. Keep the pilot authoritative and escalate for a reviewed
-migration. Never delete records to make room.
-
-Before fencing the pilot, Pause checks capacity, the staging records and
-the proposed initial coordinator state. Existing seed data, handover
-receipts, journal rows or reservation metadata block a fresh fence. Pause
-and Activate check recorded approvals and renewals against their effective
-windows, policy history and grants before advancing. Approval can happen
-early, but execution must fit in order. A Pause whose grant ended before
-the last Import approval blocks Activate. Both steps reject an orphaned
-journal, reopening record or reservation index. A lost
-fence reply can still complete Pause so Restore remains available.
-Earlier Import executions without the final staging block transfer. A fresh
-Activate requires exactly one signed Pause execution matching the saved
-receipt and target. A legacy Import can still proceed through a signed
-Pause. If an older paused installation has no Pause execution, preserve the
-fence and investigate before continuing. Never fabricate missing evidence.
-
-Restore keeps its independent checks. Missing Pause or Activate executions
-do not by themselves prevent a separately approved return to the pilot.
-In that case receipt inspection remains inconclusive even after Restore.
-Verify the actual writer and serving version independently.
-
-Before Activate, check provider history for occupied labels, including
-earlier stages that the pilot overwrote. Before an upgrade or downgrade,
-check every in-flight Start and Rollback against provider history and verify
-both readers understand all retained records, including any legacy source.
-
-Before installing the writer, inspect a complete frozen export without
-writing. Record its pin, current phase and preflight results as a required
-installation gate. Count all `handover:execution:` keys. Require
-`linkedJournalEvidence(frozenStore(rows))` to pass. Check the journal,
-pilot pointer, gate, provider and actual writer independently. Use the
-checks for the observed phase and stop on any disagreement.
-
-- Before Pause, verify the pilot owns writes and there is no coordinator
-  seed, journal, gate, reopening or reservation index. For a staged Import,
-  verify the complete staging chain, current pointer and approvals. Require
-  at most 61 executions before fencing. If a fence already landed without
-  a Pause receipt, keep it in place and reconcile the exact Pause using
-  the original writer before installing this version. Measure the complete
-  interrupted Restore retry as well as the first close.
-- While paused, verify the fence and imported state against the original
-  target. Before Activate require at most 62 executions including one
-  matching signed Pause execution. Check the approvals, policy windows
-  and remaining Activate conditions above. Keep Restore available.
-- With the coordinator active, require
-  `importedOperations(frozenStore(rows), scope, { now, policy })` to resolve on the proposed
-  snapshot using current time and the authenticated policy snapshot.
-  Verify every expected reservation and the proposed recovery ID.
-  On a frozen copy check `inspectTransfer` in Restore mode and
-  `orderedPolicies` against the proposed approval and actual current rules.
-  Record whether the current phase allows Restore and what is needed
-  before closing. Rehearse a retry under a backup order as well.
-  Follow the conversion procedure below for long histories.
-- After Restore, keep coordinator writes disabled. Check the Restore and
-  reopening records and verify the serving target and pilot ownership.
-  A completed handover cannot be activated again.
-
-An older writer could leave `state` with `count: 0` after refusing the
-first Request. On a pilot-owned installation this still blocks Import,
-even if the journal is empty. Check for `state`, `original`, `count`,
-`dispatch` and `applied` before Import. Preserve the entire export, leave
-the pilot in control and independently verify there were no accepted
-decisions or external effects. Require a reviewed reconciliation and a
-verified clean coordinator installation before retrying signed Import.
-Never clear a seed on the strength of the counter alone.
-
-For both direct and imported installations, check the last applied
-generation against the retained admission, execution, health and signed
-observation records during frozen preflight. Include any later refresh,
-reconciliation and rollback takeover. If these records disagree, preserve
-both stores and reconcile independently before changing writers. A damaged
-predecessor can prevent both normal delivery and recovery.
-
-Active installations with up to 64 readable executions do not use the
-oversized-history converter. Verify signed Import index compatibility
-before installing, including on histories within that limit.
-At exactly 64, a legacy installation can still Restore when otherwise
-eligible. This commits execution 65. Signed inspection then refuses even
-the Restore receipt. Before releasing the pilot, verify the SQLite Restore
-and reopening records and the stamped R2 pointer independently.
-
-Without a converted index, a label lookup reads at most 64 executions plus
-one overflow row. A live lookup on a converted installation replays the
-retained history once before probing the index. Losing a signed Import
-approval blocks new offers and admissions even when the index is intact.
-Switch checks, including Rollback and Deliver offers, page through all
-retained executions. They check one policy history from the earliest retained Import
-through Pause, Activate, the application journal and the current policy.
-Observation refresh, health projection and platform preflight also check
-that history, including the Admin grant for a retained Reconcile under
-the current policy. Deliver checks grants and proof expiry again after
-replay, before a fresh desired write or dispatch.
-Measure the longest retained history before hosting, including repeated
-reads through dispatch and acknowledgement.
-Restore records the digest of the closing order in the same transaction
-as its execution. Before closing or reopening, Restore pages through all
-retained executions, including converted histories. It checks signed
-decisions when present, release and recovery records, and policy order.
-Legacy transitions can lack signed approvals. A malformed execution blocks
-Restore even if the pilot remains fenced. Damage confined to the label
-reservation index need not prevent Restore.
-A retry or backup order checks the closing execution and every
-retained attempt, including the original fence version and the order
-of attempts across separate approvals. The closing approval must cover the
-last applicable observation, refresh and reconciliation before reopening
-can proceed, even under a backup order. A damaged order
-or conflicting attempt stops reopening. Preserve both stores for independent
-reconciliation. For a journal already closed by an older writer without
-this index, the fallback reads up to 65 executions plus one overflow row.
-Stop before upgrade if an interrupted legacy Restore lacks a readable
-closing execution. The index cannot reconstruct it. Keep the pilot fenced
-and preserve both stores until independent reconciliation.
-This limit applies to completed as well as interrupted older Restores.
-Beyond it, receipt replay and renewal refuse. Reconcile independently
-before upgrading.
-Before installation, measure the first Restore and retries with the longest
-expected histories and attempts. Each candidate winner requires a capacity
-check against the full attempt history. Measure Deliver and ResumeRollback
-with the longest histories and largest supported bundles against the host
-time limit.
-Signed receipt inspection keeps its 64-execution limit even after conversion.
-A remaining reservation header or boundary proves the history exceeded the
-limit. Inspection refuses even if a partial restore lost the older executions.
-Generated offers try at most 64 names per plan, counting both pilot and
-journal collisions, and require permission for the chosen name. When all
-are claimed, use a fresh, independently verified ID with the signed command.
-The environment view rechecks ownership and the CONTROL version after proof
-reads. A policy change denies the read. Expired proofs and grants withdraw
-affected offers. A fresh Deliver requires the promotion proof and recorded
-participants through the final policy sample, or the retained archive for
-a rollback. The dedicated promotion runner has no team grants and cannot
-read the environment view. Use its private signed command. If the provider
-already serves the exact pending target and the desired pointer and
-manifest agree, the current executor can acknowledge that switch without
-a new dispatch. A new acknowledgement requires the exact pending dispatch
-record in SQLite, even if the provider and desired state already agree.
-Signed switch checks replay the ordered journal from the imported or empty
-seed and compare the retained live and rollback slots. A closing Restore
-order, reopening attempts or a confirmation contradict an active writer.
-Keep both stores intact for independent reconciliation. A takeover claim
-must follow settlement of the prior release. A later refresh can follow
-the claim. Reconcile missing actions against the journal before retrying,
-even when Request or Approve remains available. Replay cost grows with
-history. Measure it on the target host before enabling delivery.
-
-If the pending record is missing, preserve the journal and reconcile the discrepancy
-independently. Never manufacture a pending record. When rollback stalls,
-check both the desired pointer and the manifest. After dispatch, neither
-can be recreated to complete the switch.
-
-If the view cannot confirm the coordinator writer, it withholds actions.
-History remains readable only while provider readback agrees with the
-journal and the reader remains authorised. A pilot that advances the
-provider can cause a 503. Check the owner, epoch and pilot fence first.
-The pilot may still own writes. If the view reports occupied or unverified
-labels, check staging and provider history before choosing a new label.
-An authorised operator can cancel an existing colliding reservation while
-the coordinator owns writes.
-An in-flight collision also shows a warning. A Deliver offer cannot prove
-that a provider will accept a reused label. Check provider history before
-acting and preserve the original journal for reconciliation.
-
-#### Active installations with more than 64 handover executions
-
-**Do not install this writer on an unconverted long history.** A fresh
-Rollback will refuse even after a failed observation, when Restore also
-refuses. [The offline rehearsal](legacy-import.ts) models a prerequisite
-for that upgrade. It provides no hosted installer or permission to write.
-If conversion refuses, keep the existing writer in place and reconcile the
-frozen evidence before proceeding.
-
-1. Freeze the sole coordinator writer. Keep the independent recovery route.
-   Reconcile the journal, fence, provider and retained approvals. Retain the
-   complete frozen coordinator export as compact UTF-8 JSON with a separately
-   held SHA-256 pin. A pin calculated from a candidate cannot prove completeness.
-2. Run `upgradeLegacyImport` with those exact bytes, scope, trusted pin and
-   the independently verified `FrozenPolicy`. Supply the current scoped
-   rules, their exact storage version and the inspection time in milliseconds
-   under the same freeze. The converter shares receipt inspection's checks
-   on execution windows, renewals, grants, journal replay, retained proofs
-   and observations. Older exports may lack signed Pause or Activate executions.
-   Each present transition must be unique and match its receipt and target.
-   Missing signatures never establish approval. Orphaned refresh or recovery
-   rows, a recovery hold or reopening record block conversion.
-   Both converters refuse an unacknowledged Start or Rollback under a staged
-   label. Independently resolve it before upgrading. Check earlier settled
-   switches against provider history too. Conversion cannot certify them.
-   If the **latest acknowledgement** reused a staged operation label at a
-   higher generation, the ordinary converter refuses. Only for a verified
-   static installation, keep the origin and desired store frozen too.
-   Run `upgradeLegacyStaticImport` with the same inputs and the
-   independently identified stores. The actual
-   static origin, desired pointer and immutable manifest must match the exact
-   applied target in the journal. The static converter limits both pointers
-   to 4 KiB each. Keep the label reserved. A matching target
-   proves neither health nor approval. Rehearse a fresh signed Rollback
-   after a failed observation. For other providers or any missing proof,
-   stop and use independent recovery.
-   The conversion preserves all originals and adds immutable reservations to
-   the same snapshot. Compare the entire result independently before atomic
-   installation under the freeze. Refuse missing, conflicting or unreadable
-   history. Never truncate the export or invent a missing approval.
-3. Before allowing writes, check the installed snapshot against the reviewed
-   result and rehearse recovery. Measure host cost through projection, admission
-   and the refreshed view. Two plans can require up to 128 successor lookups
-   per projection. Retain both snapshots. To revert, reconcile later
-   decisions and provider state first and use a reviewed compatible writer.
-   Never restore an earlier snapshot over subsequent commands.
-
-This relies on trustworthy, immutable coordinator records. The header binds
-the pin, epoch and scoped sources. Its `inventory` field also commits to
-every executed Import order digest in key order. The live admission or
-offer compares the digest of its full replay before probing any label.
-Losing an execution blocks admission even if another order used the
-same label. The frozen lookup without a live policy is only for an
-independently verified copy. Earlier rehearsal headers without this
-field require a new conversion from the independently pinned original
-export under the same freeze. Never derive the field from a suspect copy.
-
-Each occupied label and a final terminator record the preceding occupied
-label. One sorted successor lookup proves a
-name lies inside an open interval or is already taken. A missing boundary
-cannot widen the adjacent interval. Each live lookup must also agree with
-the labels replayed from the retained stagings. A damaged lookup or a
-disagreement blocks that name.
-No projection, approval or new writer can populate this prefix at runtime.
-A substituted snapshot or lost custody requires independent reconciliation.
-
-Exact retries and Cancel retain their checks. Cancel a colliding reservation
-before Start. Before upgrading, reconcile any in-flight Start or Rollback
-against the imported labels. Deliver and ResumeRollback require proof
-that the operation is free before writing, including on a retry. If a
-collision or damaged history blocks progress, preserve the pending record
-and reconcile with the independent recovery copy. A provider-confirmed
-pending target can still be acknowledged without another dispatch.
-An unreadable index after activation can also block Rollback while a failed
-observation prevents Restore. Keep the independent recovery route available.
-Run `bun test ./writer-admission.test.ts ./import-custody.test.ts ./imported-operation.test.ts ./legacy-import.test.ts ./handover-receipt.test.ts ./rollback.test.ts` here.
-
-If the latest coordinator acknowledgement reuses the source label or any
-retained staging label, inspection returns an empty 409. Keep writes paused
-and verify the actual provider history independently. A later 200 after
-another release cannot resolve the earlier ambiguity. If Restore leaves that
-acknowledgement in place, the conflict persists. During an operator
-recovery hold even receipt reads return 409. Preserve the hold and all
-associated records, including `recovery:gateway-applied-at`,
-`recovery:gateway-approval`, `recovery:gateway-dispatch` and
-`recovery:gateway-reconciliation`. Any one of these records blocks
-switches and Restore. There is no automatic unfreeze.
-
-A rules version identifies one write to the scoped policy. The approvals
-and renewals for executed or attempted orders, retained release decisions
-and inspection must fit an order in which no replaced version becomes
-current again. Inspection checks roles against the rules where the version
-still matches. For older versions only the retained role assignments can
-be compared. Inspection skips unused orders and cannot tell when an
-unrecorded policy change happened.
-
-Approval windows must allow the steps and attempts to run in order.
-Every signed Import execution requires a matching approval, even after
-supersession. Renewal cannot replace a missing Import approval. Preserve
-both stores and reconcile independently. For other executed transitions,
-the execution can prove its decision even when the separate approval row
-is missing. The check then uses the decision’s recorded expiry. A lost
-renewal could have shortened the window. Reconcile any missing records with
-your independent copies before relying on the timing.
-
-A stamp needs the exact decision in the SQLite execution or the separate
-retained approval. A later renewal alone cannot prove an earlier stamp.
-
-Only if the remaining checks pass, a 409 can include the checked receipt
-with either or both of these warnings.
-
-- `"importExecution": "unverified"` means no Import execution survives or
-  the saved Import index or staging evidence conflicts with the surviving executions.
-  The later receipt cannot establish complete Import provenance. Preserve
-  the snapshot and compare it with independent records.
-- `"reopeningEvidence": "unverified"` means a renewal displaced an approval
-  needed to corroborate a reopening stamp. The reply omits all reopening
-  details, including any claim of confirmation.
-
-Keep writes on hold and reconcile those records with independent evidence.
-Other conflicts, including contradictory records or more than 64 executions
-including earlier Import stagings, return no receipt. Inspection also returns
-an empty 409 if an older writer recorded a renewal before its original
-decision, or if a renewal in the same millisecond records different authority
-such as a new token expiry. Preserve the records and reconcile the timing
-independently.
-
-A Restore receipt requires the gate to be `restored`, which blocks new
-coordinator releases. An earlier R2 write can still land late, even if the
-fence looks unchanged. For a pending or confirmed attempt, the recorded
-fence cannot name the R2 version containing the reopened bytes. While
-the marker is present, a pending attempt must name that exact version.
-A pending attempt requires the exact fence, the reopened bytes or a later
-readable pilot generation. Only the exact reopened bytes may carry a stamp.
-It must match a retained attempt and, once confirmed, the recorded winner.
-Before returning a confirmed Restore, inspection requires the reopened pointer or
-a later pilot generation. A conflicting stamp on the original reopened bytes
-blocks the receipt. Closing the pilot again also makes that historical
-confirmation unavailable. Save it before applying a new fence.
-An absent stamp or later release
-cannot independently verify the winner. Account for outstanding writes
-and check R2 separately.
-
-| Restore `reopening` | What SQLite recorded |
-| --- | --- |
-| `NoRecord` | No saved attempt or confirmation. Inspection found the expected unstamped marker. The R2 outcome is still unknown. |
-| `Unconfirmed` | The original fence version and every attempted approval stamp. Compare them with saved R2 metadata and operator records. Reading never confirms a write. |
-| `Confirmed` | The stamp that reopened the pilot. Confirmation clears the pending key and preserves competing attempts. Later writes may have changed R2. |
-
-Each stamp is the order digest, a colon and the approval time in Unix
-milliseconds. A different approval may have reopened the pilot. A refusal,
-missing order or unexpected reply leaves the result unknown. Keep writes on
-hold. No receipt authorises a retry or a manual write.
-
-Run the model and signed inspection checks here to cover restart and
-recovery after lost replies.
-
-~~~sh
-bun test handover-snapshot.test.ts handover-history.test.ts handover-timing.test.ts handover-policy.test.ts handover-receipt.test.ts handover.test.ts reopening.test.ts hold.test.ts
-~~~
-
-## Nominated Admin channel
-
-Use the reviewed, digest-checking coordinator build. Keep the one-time
-[Admin relay](admin-channel.ts) separate from the gateway and the workload.
-Before each step, the operator verifies the serving generation, retained
-proof, desired records, origin and the exact instruction. Store the order
-as canonical UTF-8 JSON without a BOM under `<scope>/handover` in CONTROL.
-Record its R2 version. Keep exclusive control through cleanup and use
-conditional writes. Set short-lived rules for the nominated direct
-Admin, the requester, the approver and the independent observer. Never grant
-the observer a release role. Have that exact order
-[approved](#handover-approval) before deploying this relay.
-
-Pin the temporary Worker to the verified external TrustedHost namespace
-(`ENVIRONMENTS`), `ENVIRONMENT_SCOPE`, `SITE_ORIGIN` and `ORDER_DIGEST`
-(lowercase SHA-256 of that exact order text). Use only the exact
-`/p/coordinator-admin` route behind the same Access application. Disable
-workers.dev, preview URLs, logging and other triggers. Verify the binding,
-deployed versions and anonymous redirect. Remove the route and Worker after
-the step. Do not carry the relay into the next order.
-
-The nominated Admin must independently check the step, environment, epoch,
-operator, target and digest. Use the same empty POST for service and human
-callers on both approval and execution routes. A service authenticates
-through Access with its own credentials from the secret manager. A person
-can use the command below. For services, send the same empty POST with
-`Content-Length: 0`, `X-Laranja-Order` and the Access service headers
-from the secret manager using a non-browser client such as curl with
-`--header @-`. Do not send Origin or Sec-Fetch headers. Some fetch clients
-add these automatically. Keep sessions separate and disable verbose traces.
-
-~~~sh
-cloudflared access curl "$site/p/coordinator-admin" -X POST -H "Content-Length: 0" -H "X-Laranja-Order: $digest"
-~~~
-
-The relay accepts no browser commands or supplied snapshot. The coordinator
-checks the order digest, caller, approval and grants again. Compare the receipt
-with the reviewed pointer and expected writer and epoch. Import returns pilot
-at 1, Pause returns paused at 2 and Activate returns coordinator at 3. Restore
-returns pilot at the instruction epoch plus one. SQLite can commit Restore
-while R2 is still fenced. Reconcile both before retrying the same order.
-A receipt can be historical. Verify the fence, serving bytes and actual writer independently
-before proceeding. A missing or unexpected response means the outcome is
-unknown, including a failed recheck after a write. Reconcile before retrying
-the identical order while its approval is current. Never advance on a timeout
-or enable both writers.
-Retire only the exact temporary order and grants after checking their versions.
-
-### Rehearse a lost Import reply locally
-
-Run `bun test trusted.test.ts -t "an existing release moves"` from this
-directory. The signed Workerd drill mounts one bundled relay at a time
-against the same private Durable Object namespace. It discards the Admin
-reply, restarts with only the inspection route, checks that an expired
-grant leaves the outcome unknown and reissues the grant for the same
-operator and order. The pilot can still write. The coordinator cannot
-take over from this check. The drill uses synthetic identities and local
-storage. It cannot establish the state of a hosted installation.
-
-Run `bun test handover-approval.test.ts` for refused, expired and withdrawn
-approvals. It also drops the Admin reply for Pause, Activate and Restore, then
-repeats each order and requires the same receipt with no further writes. Run
-`bun test reopening.test.ts` for interrupted Restores, new recovery fences and
-the manual write.
-
-### Check an uncertain Import
-
-If the Import reply is missing, keep the exact order. Remove the Admin relay
-and its route. Close approval and execution.
-Use the separate [read-only relay](import-status-channel.ts) with the same
-verified binding, scope, origin and order digest. Expose only the exact
-`/p/coordinator-import-status` route behind the same Access application, with
-workers.dev, preview URLs, logging and other triggers disabled. With ordinary rules the
-nominated Admin checks the order and uses their own Access login.
-
-~~~sh
-cloudflared access curl "$site/p/coordinator-import-status" -X POST -H "Content-Length: 0" -H "X-Laranja-Order: $digest"
-~~~
-
-For a scoped check, grant the same [inspection permission](import-inspection.ts)
-to a person or agent using their own Access identity. Automate setup and cleanup under the
-installation’s policy owner identity. Give the inspector a separate identity
-without CONTROL access. Check coordinator compatibility and rollback first.
-Reserve both CONTROL keys exclusively. If earlier temporary controls remain,
-close their routes, settle outstanding requests and archive the exact records.
-Verify ownership and versions before retiring those temporary controls.
-Stop on an active policy or uncertain ownership. Create each new record
-only if absent. Stage the original unchanged order at
-`<scope>/handover` and the compact JSON below at `<scope>/rules` in the
-shown field order without a trailing newline. Substitute the production scope, SHA-256 of the original
-order bytes, principal, verified Access issuer and application
-audience, and a fresh interval in Unix milliseconds of at most ten minutes.
-
-~~~json
-{"kind":"InspectImport","scope":"example/app/production","order":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","principal":"service:inspect.access","issuer":"https://example.cloudflareaccess.com","audience":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","starts":1900000000000,"expires":1900000600000}
-~~~
-
-Use the same empty POST for either identity. An agent uses its own service
-credentials from the secret manager and must already have Access to the
-route. A person uses their own Access session. Keep credentials and assertions out of logs. Only the
-status handler accepts this window. It checks both storage versions and
-the session and window deadlines before returning. Freeze control changes
-through the read since separate storage reads cannot lock both records.
-Arrange automatic cleanup even on error. Remove the route and relay,
-verify and remove only the two owned versions and confirm closure.
-Retire any temporary Access admission and credentials. Never mix this window
-with normal rules or replace a live policy. Reinstalling rules changes their
-version and requires fresh approval for any subsequent command.
-
-For a signed order both paths require matching execution and approval
-history and the current staging digest at the front of the Import index.
-Each new staging records the exact executed approval, raw order digest and R2 version together at
-`migration:current-import` in the same transaction. All three must match.
-This extra record grants no authority. If present it must agree with the
-source, index and last feasible execution before replaying or replacing
-Import, starting a new Pause or activating the coordinator. A contradictory
-record produces an unverified receipt. A downgrade that restages Import
-without updating the supplemental evidence can cause this conflict. Freeze
-writes, preserve the snapshot, original order, approvals, R2 object versions
-and provider receipts, and compare them with independent recovery copies.
-Restore only a corroborated, consistent snapshot under the recovery plan.
-Do not delete the conflicting record or retry with a new approval.
-An already fenced Pause can still finish so the operator can Restore. A missing record leaves signed
-presence inconclusive, including after a no-op that stored no new staging.
-Give the inspector the original order type alongside its digest and record that type with the result.
-An earlier order cannot establish presence after a new staging, even if the
-pilot bytes are identical. A signed installation without the index gives an
-inconclusive result. Preserve its evidence for independent reconciliation. Different orders with identical
-content cannot substitute for one another. Orders from before signed
-approvals can only establish the presence or absence of a matching source
-comparison. Any surviving signed approval blocks that legacy check. They cannot establish which request stored it. An index that disagrees with
-the saved executions leaves the check inconclusive.
-
-Upgrade both the status relay and coordinator before submitting an Import
-that needs version 2 evidence. The check reconciles retained comparisons
-with the current pilot generation. A signed result checks policy ordering and available grant evidence.
-It cannot recover superseded rules or authorise Pause. A rollback of
-either side makes the check inconclusive. Require HTTP `200`, `version: 2`,
-the pinned digest in `order` and the expected `orderType` (`signed` or
-`legacy`). Reject older bare answers. A result with `staged: true` confirms the exact Import comparison is in the
-coordinator and matches the current verified pilot pointer, R2 version and
-ETag, retained bytes, desired records and provider target. A `200` with
-`staged: false` confirms the comparison is absent at the time of the check.
-Any other response leaves the outcome unknown. A stored comparison cannot
-identify a particular dispatch. The check makes no writes and grants no
-authority to Pause. Verify the fence, serving bytes and actual writer
-independently before proceeding. Remove the read-only route and relay after
-the check.
-
-An absent comparison is a point-in-time result. A request still in transit
-could arrive later. Keep the pilot as sole writer. Account for outstanding
-requests, verify the approved order and pilot again and obtain current
-authority and approval before any repeat. If the old controls have expired, use
-a fresh approved inspection window with the same exact order and nominated Admin.
-Never revive expired grants. If the pilot or staged comparison differs,
-establish the current verified source and review a new Import order before
-replacing the staged comparison. Never infer absence from an error.
-
-## Writer handover
-
-Run `bun test handover.test.ts handover-approval.test.ts reopening.test.ts trusted.test.ts` here after both frozen installs. The [integration test](migration-fixture.ts) starts with a nonempty pilot pointer at generation 16, staged HTML bundles and evidence, an equivalent desired manifest and a simulated provider serving that target. The pilot has one installation-wide R2 release key. Bind HANDOVER to exactly one organisation/project/environment in a **disposable** store.
-
-1. An operator places a [scoped instruction](migration.ts), target, nominated operator, requester and independent approver in CONTROL. The approver [approves that exact order](#handover-approval). The nominated operator must then authenticate with a current direct production admin grant. The private handover call does not accept a replacement snapshot in the request body. Import compares the expected and actual canonical pilot pointer, archived data and confirmed target.
-2. The pilot advances to generation 17 after the first comparison. A stale pause fails and the pilot keeps control. Repeat Import with the newly confirmed target. Pause fences the R2 key before committing the imported SQLite state. If the reply is lost, the stored comparison identifies the same fence after restart. A conditional replacement of the pilot release key prevents a delayed write using the former ETag. The [fence](../../src/release/internal/serving.ts) binds the R2 source version to a nested snapshot of the verified site. Only the gateway’s static serving path can use that snapshot. It checks the bundle digest on each read. A release command requires an ordinary top-level pointer and cannot use the fence as write authority.
-3. Activate checks the fence and target before enabling the coordinator. Each signed command that can change state needs the current writer epoch. Prior receipts remain readable with current authority. The [SQLite gate](handover.ts) serialises transitions with the same object that owns release decisions.
-4. Restore requires a settled, independently observed target, matching provider and desired state, and the pilot-format assets and evidence for the resulting pointer. The test stages these archive bytes separately. Close the coordinator gate before conditionally returning the key to the pilot. Preserve the latest verified generation, original snapshot and prior receipts. Reopening the pilot ends this rehearsal.
-
-Use the read-only Import check after an uncertain Import. For subsequent steps, reconcile before retrying the same instruction. Historical receipts cannot reactivate a writer. If the pilot wins before fencing, recheck its state and repeat the comparison. Once fenced, keep the installation paused and reconcile any change before proceeding. The rehearsal accepts a canonical initial pointer and HTML-only releases. It writes JSON with a trailing newline on restoration to distinguish an unchanged pointer from its original ETag. Never use this fixture as a live migration script. Keep the fence-aware gateway serving until Restore has put the ordinary pointer back. An older gateway cannot read the fence. A production rollout still needs verified archive transfer, a supported provider adapter and recovery from failed observations.
+Send GET requests with each caller's own Access credentials. Expect 204 for an
+authorised operator, 403 for the observer, which has no grants, and an empty,
+no-store response. A denial from Access itself is inconclusive. The probe
+forwards only the Access assertion to signed status and returns no state.
+A 503 means the state is unavailable or a release already exists. A pass proves
+a permitted read of generation zero. It does not prove authority to write.
+Remove the route and the temporary Worker afterwards.
 
 ## Independent static rollback
 
@@ -1221,7 +236,7 @@ precludes direct recovery by that agent even if the generation changes.
 The runner and observer cannot act as admins. Keep the observer separate
 from the initiating, replacement and reconciling operators across rotations.
 After a service acts, retain a coordinator that understands its receipts.
-Earlier hosts reject this history and block subsequent releases and Restore.
+Earlier hosts reject this history and block subsequent releases.
 Service recovery requires an explicit `changeScope`. Verify that the project
 matches the production scope before upgrading. Enabling this binding also
 requires a verified Change selection for new promotions. Reconcile, History and
@@ -1233,7 +248,7 @@ receipts retain their original permission check. Run
 Run `bun test rollback.test.ts` here. This local rehearsal calls the private [signed host](host.ts) directly. It needs a valid Access assertion, the coordinator, the archive, the provider and an independent observer. It works without the dashboard, the active preview, the Change journal or the original publisher.
 
 1. Choose a new operation ID and the current base generation. After a successful release, use its retained predecessor. After a failed observation, use the last independently verified release. With no verified target, stop. The static plan has `kind: "static"`, the retained bundle digest as `release` and the retained evidence ID as **both** `evidence` and `id`.
-2. Send `POST /` with `action` set to `Rollback` and the exact `target` containing scope, operation, base generation and plan. Include the active writer epoch during handover. The coordinator compares the applied target, desired pointer, manifest and provider. It checks the original evidence and bundle in STORE. The receipt says `executing` at the next generation. The operation remains in `recovering` until observed.
+2. Send `POST /` with `action` set to `Rollback` and the exact `target` containing scope, operation, base generation and plan. The coordinator compares the applied target, desired pointer, manifest and provider. It checks the original evidence and bundle in STORE. The receipt says `executing` at the next generation. The operation remains in `recovering` until observed.
 3. As the same operator, send `Deliver` with the original target and base generation. Each external write requires current authority and verified retained bytes. After a lost reply, retry the same operation. The provider accepts only the expected predecessor or the exact prior switch.
 4. An independent observer checks the served version and health, supplies a fresh report and sends `Observe` with the **new** generation. Successful rollback consumes the one-step recovery target. Keep the failed release and the recovery in the journal. Rebuild D1 from that journal if needed.
 
@@ -1243,7 +258,7 @@ Use the private signed host. Keep the original account revoked. Read the executi
 
 1. Check the provider and desired state. If a switch may already have reached the provider, use Reconcile below. If its outcome is uncertain, keep the writer fenced until the provider confirms the target.
 2. In the trusted `<scope>/rules` record set `rollbackRecovery` to `{ target, successor, expires }`. Use the executing target, the chosen direct production Admin principal and a short expiry in Unix milliseconds. Preserve the rest of the rules. Only the trusted policy operator can issue this nomination.
-3. The nominated admin sends `POST /_recovery` with `{ "action": "ResumeRollback", "target": … }`, their own Access assertion and the current writer epoch for an imported site. The coordinator checks the journal and retained proof. After reading the archive it checks the serving predecessor, desired pointer and manifest inside the final ownership and policy checks. The SQLite claim rechecks the signed session, grants and nomination. A refusal at this point leaves the claim open. An accepted claim records both operators and fences ordinary delivery for this operation. It cannot change the approved bytes or allocate another generation.
+3. The nominated admin sends `POST /_recovery` with `{ "action": "ResumeRollback", "target": … }`, and their own Access assertion. The coordinator checks the journal and retained proof. After reading the archive it checks the serving predecessor, desired pointer and manifest inside the final ownership and policy checks. The SQLite claim rechecks the signed session, grants and nomination. A refusal at this point leaves the claim open. An accepted claim records both operators and fences ordinary delivery for this operation. It cannot change the approved bytes or allocate another generation.
 4. After a lost reply check for a completed switch first. Reconcile a pending switch against the live target. If no dispatch was attempted, retry the same nomination and target. A recorded successor cannot be replaced by editing the nomination. After acknowledgement, an independent observer verifies the served files and signs Observe. Remove the temporary nomination once settled.
 
 ResumeRollback and Reconcile check that the recorded claim still matches and the acknowledgement cannot predate it. If the clock moves backwards, verify the time, the saved claim and the provider before retrying. ResumeRollback rechecks the retained archive after dispatch. If the archive becomes unavailable and the switch is pending, use Reconcile against the exact confirmed target. A refusal can also arrive after dispatch if authority expires before acknowledgement. Check the actual target even after a 403. Save the private response with the incident record. It identifies the original operator, successor and claim time. History preserves the original decision and observer.
@@ -1258,17 +273,17 @@ Send `POST /_recovery` with the signed assertion and a body containing only `act
 
 | Action | Evidence required | Result |
 | --- | --- | --- |
-| Reconcile | The executing operation, recorded Start or Rollback, a matching pending dispatch or acknowledgement, exact desired pointer, immutable manifest and live provider target. Supply the active writer epoch during handover. | Recheck the dispatch record or existing acknowledgement inside SQLite before recording the operator and acknowledging the switch. Retries preserve the original observation window. The separate operator receipt records when the admin reconciled the switch. No provider or R2 writes. The result remains `awaiting-observation`. |
+| Reconcile | The executing operation, recorded Start or Rollback, a matching pending dispatch or acknowledgement, exact desired pointer, immutable manifest and live provider target. | Recheck the dispatch record or existing acknowledgement inside SQLite before recording the operator and acknowledging the switch. Retries preserve the original observation window. The separate operator receipt records when the admin reconciled the switch. No provider or R2 writes. The result remains `awaiting-observation`. |
 | History | The current generation and matching Start or Rollback. Compare every scoped D1 row with the ordered journal. | Return the matching rows. A missing, stale or unreadable projection returns 409. |
 | Rebuild | The same journal checks. | Replace only the named scope in an atomic D1 batch, check the readback and return the rows. |
 
-History and Rebuild both return 413 when the scoped journal exceeds 64 decisions. This limit does not stop the coordinator from recording further decisions. Only the coordinator projects this scope. The pilot has no D1 writer. The operator receipt stays in SQLite outside the decision rows and the build archive.
+History and Rebuild both return 413 when the scoped journal exceeds 64 decisions. This limit does not stop the coordinator from recording further decisions. Only the coordinator projects this scope. The operator receipt stays in SQLite outside the decision rows and the build archive.
 
 A runner with an expired grant cannot resume delivery. If a switch already happened, an admin can reconcile it without reviving the original permissions. A current runner can still confirm an exact prior switch through Deliver. Every new external write needs fresh execution authority. Never infer a switch from desired state alone.
 
-If the observer disappears, keep the release open and health unknown. During handover the pilot keeps serving the imported snapshot. Assign a separate observer in trusted policy. Check the real version and response before providing a fresh report and signing Observe. The original requester, approver and executor remain ineligible to observe even after a role change. Check settlement, archive the verified evidence, then restore the pilot. A D1 row cannot approve a release or supply a health report.
+If the observer disappears, keep the release open and health unknown. Assign a separate observer in trusted policy. Check the real version and response before providing a fresh report and signing Observe. The original requester, approver and executor remain ineligible to observe even after a role change. Check settlement and archive the verified evidence. A D1 row cannot approve a release or supply a health report.
 
-If the provider disagrees or the switch never happened, keep the pilot fenced and reconcile the discrepancy independently. After a failed observation, check whether a [verified recovery target](#independent-static-rollback) is available. This recovery path cannot force a deployment, withdraw a partially executed plan or perform an automatic rollback.
+If the provider disagrees or the switch never happened, stop writes and reconcile the discrepancy independently. After a failed observation, check whether a [verified recovery target](#independent-static-rollback) is available. This recovery path cannot force a deployment, withdraw a partially executed plan or perform an automatic rollback.
 
 ## Independent production observation
 
@@ -1278,7 +293,7 @@ Run the [observer](observe.ts) on a separate host with a trusted installation co
 bun engineering/coordinator/observe.ts "$target_file" "$origin" "$scope" "$observer" > "$report"
 ```
 
-The observer [samples the site](../../docs/observation.md#check-from-outside-the-gateway) until the reported generation and the served bytes agree five times in a row. A route can briefly serve the previous HTML after the new version appears. Check the exit status. If the window ends without five matches in a row, for example because of a persistent mismatch, HTTP errors or redirects, there is no report. An unsettled release stays in flight with unknown health. Run the observer again. If the site never agrees, keep the release unsettled and investigate the origin independently. See [persistent wrong files](#persistent-wrong-files) before attempting recovery. Observing again never repeats a deployment. The output contains no authority. The trusted control publisher checks the target and designated observer before staging the exact report at `<scope>/observation` in CONTROL. Never give the observer general write access to that bucket. Authenticate the designated observer separately for the existing private Observe or [refresh](../../docs/platform-evidence.md) command within 30 seconds of the last sample’s start. The host checks the same execution, current policy, observation time and writer epoch. An imported pilot snapshot has no signed observation receipt. Settle a fresh coordinated release before using platform evidence.
+The observer [samples the site](../../docs/observation.md#check-from-outside-the-gateway) until the reported generation and the served bytes agree five times in a row. A route can briefly serve the previous HTML after the new version appears. Check the exit status. If the window ends without five matches in a row, for example because of a persistent mismatch, HTTP errors or redirects, there is no report. An unsettled release stays in flight with unknown health. Run the observer again. If the site never agrees, keep the release unsettled and investigate the origin independently. See [persistent wrong files](#persistent-wrong-files) before attempting recovery. Observing again never repeats a deployment. The output contains no authority. The trusted control publisher checks the target and designated observer before staging the exact report at `<scope>/observation` in CONTROL. Never give the observer general write access to that bucket. Authenticate the designated observer separately for the existing private Observe or [refresh](../../docs/platform-evidence.md) command within 30 seconds of the last sample’s start. The host checks the same execution, current policy and observation time.
 
 ### Persistent wrong files
 
@@ -1312,7 +327,7 @@ On success, check the target and negative result against the reviewed decision, 
 
 Run `bun test selected.test.ts` here. The signed local exercise requests a release in the dashboard, approves it through MCP, delivers it as the trusted runner, reads the actual site and checks history through the CLI transport. The provider and observer are fixtures.
 
-Bind the private environment namespace as `ENVIRONMENTS` with `ENVIRONMENT_SCOPE` set to the policy’s `organisation/project/production` path. An imported environment also needs the trusted `ENVIRONMENT_EPOCH` from the fenced handover. Never expose the namespace, its internal routes or the epoch header directly to a client. In this mode the gateway refuses direct promotion and rollback. Only the provider-confirmed target can serve traffic. Keep existing installations on the current writer until handover is rehearsed.
+Bind the private environment namespace as `ENVIRONMENTS` with `ENVIRONMENT_SCOPE` set to the policy’s `organisation/project/production` path. Never expose the namespace or its internal routes directly to a client. In this mode the gateway refuses direct promotion and rollback. Only the provider-confirmed target can serve traffic. Existing installations [start a new environment](#start-an-environment).
 
 Open `/p/environment`, run `laranja environment get --json` or call `get_environment`. Check the Change, generation and plan. Use one returned action unchanged in `laranja environment act <action.json> --json` or `act_environment`. Refresh after a conflict or a lost response. The coordinator derives the target again, checks grants and dispatches through the signed command path. A rollback first reserves recovery. The same operator then confirms delivery. Runner and observer use their separate signed service commands. The view shows up to 64 recent decisions. Fresh observation requires a matching report from the assigned observer within 30 seconds. Missing or stale observation leaves health unknown.
 
@@ -1346,19 +361,19 @@ Run `bun test ./direct-admission.test.ts` here for the first release in a fresh 
 
 The policy version in the target identifies the entire registration. The installer records each used version in SQLite alongside the current registration. Repeating the exact current registration is safe. Every change requires a never-used version, including restoring old grants. Keep the version markers with the journal across restarts. The current marker binds the current registration and every retired key. Losing any marker, a decision or its retained registration stops installation and admission. Preserve the surviving records even on a 403. The synthetic hold commits two stop records together. Either surviving record blocks admission and installation. This does not cover loss of both. The rehearsal allows 256 versions per environment. Before reaching capacity, stop externally and preserve the full history. A refused update cannot revoke the previous grants. This consistency check cannot detect a coordinated rewrite or rollback of the entire database. Preserve older journals without these markers for independent reconciliation.
 
-The [admission check](direct-admission.ts) reads the immutable archive and checks for a pilot pointer before entering SQLite. It requires exclusive ownership of the fresh environment and a stable archive. External storage is outside the transaction. Inside one transaction the host checks the exact registration, current grants, session deadlines, hold and environment state, then records the Domain decision. The original pointer must be empty. Both journal indexes must contain exactly the decisions for the current phase, including on retries. An orphan key or contradictory receipt stops admission. The Request retains the full registration. Both decisions retain the principal, policy version and original Access expiry. Neither of these decisions dispatches work or changes serving.
+The [admission check](direct-admission.ts) reads the immutable archive and checks for a gateway-owned release before entering SQLite. It requires exclusive ownership of the fresh environment and a stable archive. External storage is outside the transaction. Inside one transaction the host checks the exact registration, current grants, session deadlines, hold and environment state, then records the Domain decision. The original pointer must be empty. Both journal indexes must contain exactly the decisions for the current phase, including on retries. An orphan key or contradictory receipt stops admission. The Request retains the full registration. Both decisions retain the principal, policy version and original Access expiry. Neither of these decisions dispatches work or changes serving.
 
 After a lost reply, retry the same action and target with a current login. A retry cannot renew expired authority. A delayed Request can return its original reservation receipt after approval only while both original sessions remain valid. Check the journal separately for the current phase. If authority has changed or a reply is uncertain, preserve the journal and reconcile before attempting a replacement. Before hosting, protect browser actions against forgery and require the exact canonical request body before admission. Prove cancellation under current authority, independent observation and rollback of the archived bytes. Keep Git-selected sites on their existing selection checks.
 
 ### Deliver the approved folder to the static origin offline
 
-Run `bun test ./direct-execution.test.ts`. After the independent Request and Approve decisions, only the registered runner service can send signed Start and Deliver requests for that original target. The [direct execution adapter](direct-execution.ts) reconstructs the original Request from the archived folder, verifies all recorded decisions and checks the current registration, grants, deadlines and archive. An exact Start advances the generation from zero to one in the same Domain journal. The runner must find a fresh environment with an empty origin, no pilot pointer and no prior desired pointer or first manifest.
+Run `bun test ./direct-execution.test.ts`. After the independent Request and Approve decisions, only the registered runner service can send signed Start and Deliver requests for that original target. The [direct execution adapter](direct-execution.ts) reconstructs the original Request from the archived folder, verifies all recorded decisions and checks the current registration, grants, deadlines and archive. An exact Start advances the generation from zero to one in the same Domain journal. The runner must find a fresh environment with an empty origin, no gateway-owned release and no prior desired pointer or first manifest.
 
 Deliver uses the coordinator’s existing manifest, conditional desired pointer and [static origin](static-origin.ts) with separate local R2 buckets. The runner still submits the original target. The coordinator derives the generation to apply. Retry the same command after interruption only under unchanged authority. An observed switch can be acknowledged without another provider write. The coordinator checks authority at the recorded acknowledgement time, including the observer grant. A refusal or lost reply can follow an external switch or a committed acknowledgement. Check the journal and origin separately. A refreshed login cannot extend the original Start, Request or approval. A successful response proves the pointer and origin selection. It leaves the operation executing with health unknown. After Start, use the execution commands for retries. Admission no longer returns the earlier decisions. Verify the served HTML and CSS independently before settlement.
 
 Use one exclusive host and a trusted clock. Keep the registration, grants and archive stable for each command. After Start the installer refuses changes. Freeze execution before revoking a grant or changing registration. The synthetic operator can write both hold records between commands. After expiry, a hold or uncertain evidence, retain the journal, original archive, desired and origin records and reconcile independently. Do not clear the hold or reseed. The installer, fault and clock controls are for this test alone. There is no public runner endpoint, live serving route, automatic recovery or change to Git selection.
 
-Run `bun test ./direct-serving.test.ts` to exercise the [gateway](../../src/hosts/gateway.ts) with the signed folder rehearsal. The test binds its private serving lookup to the same coordinator after restart. The test installation gives the gateway a reader scoped to the registered service’s archive prefix. Corrupt or missing bytes cannot fall back to a pilot copy. The observer confirms the served generation and derives the digest from five matching HTML and CSS samples. The gateway transport is local. Measurement alone leaves health unknown and the test result at “Not run”.
+Run `bun test ./direct-serving.test.ts` to exercise the [gateway](../../src/hosts/gateway.ts) with the signed folder rehearsal. The test binds its private serving lookup to the same coordinator after restart. The test installation gives the gateway a reader scoped to the registered service’s archive prefix. Corrupt or missing bytes cannot fall back to a gateway copy. The observer confirms the served generation and derives the digest from five matching HTML and CSS samples. The gateway transport is local. Measurement alone leaves health unknown and the test result at “Not run”.
 
 Only the designated service can submit the measured [report](./observe.ts) with its signed Access assertion to the fixture’s private `/_direct-observe` endpoint. Obtain the session before measuring. Send canonical JSON without the CLI’s trailing newline. A new report must cover the exact acknowledged target and be less than 30 seconds old at the final synchronous authorisation check under the SQLite write lock. This fixture refuses a new report aged exactly 30,000 milliseconds. The older selected-site reader accepts equality. The coordinator checks the journal, frozen registration, grant, session, desired pointer and provider before recording its decision. Keep those resources stable under the same exclusive writer as delivery. No dashboard action or release permission follows from a report.
 
@@ -1376,7 +391,7 @@ The operator keeps the service registration, journal, grants and clock under exc
 
 Run `bun test ./hold.test.ts`. After a signed switch the independent operator can stop writes in the same SQLite environment object, even before the first observation, after a failed observation or while the next release awaits execution. The hold targets the applied switch, which may differ from the last healthy release. The [test-only host](hold-fixture.ts) accepts a direct signed request from the nominated human production Admin. The operator stages the exact applied target, gateway deployment, approved plan digest, policy version and deadline independently. The request and staged order must match the canonical encoding byte for byte. The receipt binds the release operation and generation. An identical authorised retry returns the saved receipt. Expiry or withdrawal can prevent a retry but cannot lift the hold.
 
-The signed coordinator checks for the stop before routing commands, including replays, platform preflight, observation, recovery and handover. Only the internal serving lookup remains available. Preserve the environment journal. Even a damaged hold blocks writes. Never delete the record, rewind the database or revert to a coordinator that ignores the hold. A missing reply or unreadable receipt leaves the outcome uncertain. Keep external changes stopped. Recheck the exact order independently before retrying.
+The signed coordinator checks for the stop before routing commands, including replays, platform preflight, observation and recovery. Only the internal serving lookup remains available. Preserve the environment journal. Even a damaged hold blocks writes. Never delete the record, rewind the database or revert to a coordinator that ignores the hold. A missing reply or unreadable receipt leaves the outcome uncertain. Keep external changes stopped. Recheck the exact order independently before retrying.
 
 Only the isolated Workerd profile can set the hold. There is no live endpoint, provider rollback or release of the hold here. The trial assumes a trusted operator supplied the independently verified deployment and plan, a healthy clock, durable storage and exclusive control of policy, order and writer changes. Before hosting, protect operator requests independently of the workload, drain and fence in-flight writers across every external path, verify all recovery versions enforce the stop and prove durable admission after a storage fault. Recovery requires separate approval. Keep the stop through provider reconciliation, fresh owner sign-in and independent checks of the restored version and bytes. Only the coordinator may resume ordinary writes after recording the exact recovery and new generation.
 
@@ -1501,12 +516,10 @@ The CLI reads no remote configuration or credentials for this operation. The sta
 
 ### Stage the updated coordinator builder
 
-The coordinator profile now needs `import-inspection.ts`, `handover-records.ts`, `import-custody.ts` and
-`restore-close.ts` in its fixed source list. A retained builder without those
-entries cannot compile this coordinator. Use the retained pilot profile to
-build the reviewed successor CLI from the same commit first. Verify that CLI
-independently before using it outside the checkout for the coordinator build.
-Retain the original CLI and both original archives for their own revision.
+The coordinator's modules are a fixed source list compiled into the builder.
+When that list changes, use the retained CLI to build the reviewed successor
+CLI from the same commit first. Verify that CLI independently, then use it for
+the coordinator build. Retain the original CLI and archives for their revision.
 Do not swap builders within a build or reuse an earlier coordinator fingerprint.
 Stop if either pair cannot be verified. Building the pair does not satisfy the
 frozen installation preflight or permit a writer change.

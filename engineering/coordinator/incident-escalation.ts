@@ -21,11 +21,12 @@ import { Target } from "./delivery.ts";
 import {
   Change,
   Environment,
+  Generation,
   inFlight,
   promotionProof,
+  ReleaseId,
   type Scope,
 } from "./environment.ts";
-import { orderedPolicies } from "./handover-approval.ts";
 import {
   decisionKey,
   dispatchKey,
@@ -42,8 +43,8 @@ import {
   reconcileKey,
   rollbackRecoveryKey,
 } from "./journal.ts";
-import { matchesTarget } from "./migration.ts";
 import { active, Expiry, grant, possibleGrant, Rules } from "./permissions.ts";
+import { orderedPolicies } from "./policy-order.ts";
 import { possibleSnapshot } from "./snapshot.ts";
 import { execution } from "./worker.ts";
 
@@ -260,10 +261,10 @@ function corroborated(snapshot: Escalation, window: JournalWindow) {
   ];
   // All times are known. Supply the exact sequence rather than inferring
   // a possible dispatch between the admission and the hold.
-  return orderedPolicies({ prefix: steps, windows: [], suffix }, [], [], {
-    rules,
-    authority,
-  });
+  return orderedPolicies(
+    { prefix: steps, windows: [], suffix },
+    { rules, authority },
+  );
 }
 
 // Rebuild the first switch from the original pointer and ordered journal.
@@ -282,7 +283,10 @@ function appliedExecution(kv: JournalReader, snapshot: Escalation) {
     Option.isNone(original) ||
     source.scope !== target.scope ||
     source.operation === target.operation ||
-    !matchesTarget(original.value, source) ||
+    original.value.current === null ||
+    ReleaseId.make(original.value.current) !== source.plan.release ||
+    original.value.currentEvidence !== source.plan.evidence ||
+    Generation.make(original.value.generation) !== source.generation ||
     original.value.generation + 1 !== target.generation ||
     Option.isNone(state) ||
     Option.isNone(applied) ||

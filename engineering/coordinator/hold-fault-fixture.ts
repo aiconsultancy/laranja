@@ -60,7 +60,6 @@ export class TrustedHost extends Host {
       fault === "orphan before approval" ||
       fault === "missing journal" ||
       fault === "stray reconciliation" ||
-      fault === "orphan import" ||
       fault === "noninitial writer"
     ) {
       if (path !== "/_approve-recovery" && path !== "/_dispatch-recovery")
@@ -69,7 +68,6 @@ export class TrustedHost extends Host {
       const marker = "fixture:injected:" + path;
       if (kv.get(marker) === undefined) {
         kv.put(marker, true);
-        if (fault === "orphan import") kv.put("handover:receipt:import", {});
         const hold = kv.get(recoveryHoldKey);
         if (fault === "still future") kv.put("appliedAt", 9_999_999_999_999);
         if (fault === "orphan reconciliation")

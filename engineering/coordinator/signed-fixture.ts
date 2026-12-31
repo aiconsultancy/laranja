@@ -120,7 +120,6 @@ export const access = Effect.fnUntraced(function* (
     who: string,
     body: unknown,
     destination: typeof Scope.Type = scope,
-    epoch?: string,
     path = "/",
   ) {
     const assertion = yield* keys.token(who);
@@ -134,7 +133,6 @@ export const access = Effect.fnUntraced(function* (
         body: encoded,
         headers: {
           "Cf-Access-Jwt-Assertion": assertion,
-          ...(epoch ? { "X-Laranja-Epoch": epoch } : {}),
         },
       }),
     );
@@ -190,12 +188,8 @@ export const access = Effect.fnUntraced(function* (
     target,
     configure,
     post,
-    recovery: (
-      who: string,
-      action: string,
-      selected: typeof Target.Type,
-      epoch?: string,
-    ) => post(who, { action, target: selected }, scope, epoch, "/_recovery"),
+    recovery: (who: string, action: string, selected: typeof Target.Type) =>
+      post(who, { action, target: selected }, scope, "/_recovery"),
     run,
     status,
     approve,

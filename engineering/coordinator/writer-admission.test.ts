@@ -8,12 +8,6 @@ import { verifier } from "../../src/hosts/access.ts";
 import { EnvironmentView } from "../../src/hosts/environment-contract.ts";
 import { Generation, initialState } from "../../src/release/index.ts";
 import {
-  activateSite,
-  drill,
-  pause,
-  restorePaused,
-} from "./approval-site-fixture.ts";
-import {
   authorityTime,
   authorize,
   current,
@@ -42,7 +36,7 @@ import {
 } from "./signed-fixture.ts";
 import { seed } from "./worker.ts";
 
-test.each(["legacy seed", "cancelled reservation"])(
+test.each(["empty seed", "cancelled reservation"])(
   "a new Request rechecks the writer after proof verification across restart (%s)",
   (history) =>
     Effect.gen(function* () {
@@ -51,7 +45,7 @@ test.each(["legacy seed", "cancelled reservation"])(
         (host) =>
           Effect.gen(function* () {
             const client = yield* access(host, keys);
-            if (history === "legacy seed") {
+            if (history === "empty seed") {
               // Previous direct writers seeded before they verified the proof.
               const rows = new Map<string, unknown>();
               expect(
@@ -85,10 +79,10 @@ test.each(["legacy seed", "cancelled reservation"])(
               .pipe(Effect.flatMap(success));
             const before = yield* inspect;
             expect(before).toMatchObject({
-              count: history === "legacy seed" ? 0 : 2,
+              count: history === "empty seed" ? 0 : 2,
             });
             yield* host.restart;
-            yield* client.put(scope + "/approval-fault", "publish-pilot");
+            yield* client.put(scope + "/approval-fault", "publish-gateway");
             const status = yield* client.status(operator, "Request");
             yield* host.restart;
             expect(yield* inspect).toEqual(before);
@@ -103,7 +97,6 @@ test.each(["legacy seed", "cancelled reservation"])(
             yield* client.accepted(operator, "Request", "reserved");
           }),
         keys.jwks,
-        undefined,
         "approval",
       );
     }).pipe(Effect.runPromise),
@@ -111,7 +104,7 @@ test.each(["legacy seed", "cancelled reservation"])(
 );
 
 test(
-  "a pilot publication during approval proof withdraws gateway offers but preserves history",
+  "a gateway publication during approval proof withdraws gateway offers but preserves history",
   () =>
     Effect.gen(function* () {
       const keys = yield* identities();
@@ -129,18 +122,14 @@ test(
               const query = yield* request(reviewer, "/p/project", {
                 name: "get_environment",
               });
-              query.headers.set("X-Laranja-Epoch", "99");
               const response = yield* Effect.promise(() =>
                 worker.fetch(query, {
                   ...env,
                   ENVIRONMENT_SCOPE: scope,
-                  ENVIRONMENT_EPOCH: "3",
                   ENVIRONMENTS: {
                     getByName: (name: string) => ({
-                      fetch(input: Request) {
-                        expect(input.headers.get("X-Laranja-Epoch")).toBe("3");
-                        return namespace(host).getByName(name).fetch(input);
-                      },
+                      fetch: (input: Request) =>
+                        namespace(host).getByName(name).fetch(input),
                     }),
                   },
                 }),
@@ -153,7 +142,7 @@ test(
             expect(before.actions.map(({ action }) => action)).toContain(
               "Approve",
             );
-            yield* put(scope + "/approval-fault", "publish-pilot");
+            yield* put(scope + "/approval-fault", "publish-gateway");
             const changed = yield* projected;
             expect(changed.actions).toEqual([]);
             expect(changed.blockers.join(" ")).toContain("writer");
@@ -167,7 +156,7 @@ test(
               [runner, "Start"],
             ] as const) {
               const prior = yield* inspect;
-              yield* put(scope + "/approval-fault", "publish-pilot");
+              yield* put(scope + "/approval-fault", "publish-gateway");
               expect((yield* run(actor, action)).status).toBe(409);
               expect(yield* inspect).toEqual(prior);
               expect(
@@ -178,7 +167,6 @@ test(
             }
           }),
         keys.jwks,
-        undefined,
         "approval",
       );
     }).pipe(Effect.runPromise),
@@ -302,156 +290,9 @@ test.each(["Request", "Approve", "Start", "view"] as const)(
             expect(yield* inspect).toEqual(before);
           }),
         keys.jwks,
-        undefined,
         "approval",
       );
     }).pipe(Effect.runPromise),
-  30_000,
-);
-
-test.each(["execution", "receipt"])(
-  "direct Deliver rejects an orphaned Restore %s after restart",
-  (record) =>
-    drill((site, _, keys) =>
-      Effect.gen(function* () {
-        yield* site.importPilot;
-        yield* site.run(pause, site.paused);
-        const pin = yield* site.run(restorePaused, {
-          epoch: 3,
-          writer: "pilot",
-          pointer: site.first,
-        });
-        // Legacy restorations did not retain the closing digest.
-        const key =
-          record === "execution"
-            ? "handover:execution:" + pin
-            : "handover:receipt:2";
-        const row = (yield* site.snapshot).storage[key];
-        expect(row).toBeDefined();
-        yield* withRuntime(
-          (host) =>
-            Effect.gen(function* () {
-              const client = yield* access(host, keys);
-              yield* client.approve;
-              yield* client.accepted(runner, "Start", "executing");
-              const inspect = host
-                .request(scope, new Request("https://coordinator.test/"))
-                .pipe(
-                  Effect.flatMap(success),
-                  Effect.flatMap(
-                    Schema.decodeUnknownEffect(
-                      Schema.Record(Schema.String, Schema.Unknown),
-                    ),
-                  ),
-                );
-              const clean = yield* inspect;
-              const load = Effect.fnUntraced(function* (
-                rows: Record<string, unknown>,
-              ) {
-                const reply = yield* host.request(
-                  scope,
-                  new Request("https://coordinator.test/fixture-snapshot", {
-                    method: "PUT",
-                    body: yield* json(rows),
-                  }),
-                );
-                expect(reply.status).toBe(200);
-              });
-              const damaged = { ...clean, [key]: row };
-              yield* load(damaged);
-              expect(yield* inspect).toEqual(damaged);
-              yield* host.restart;
-              expect(yield* inspect).toEqual(damaged);
-              expect(yield* client.status(runner, "Deliver")).toBe(409);
-              expect(yield* inspect).toEqual(damaged);
-              yield* client.untouched;
-              yield* load(clean);
-              expect(yield* client.status(runner, "Deliver")).toBe(200);
-            }),
-          keys.jwks,
-          undefined,
-          "approval",
-        );
-      }),
-    ),
-  30_000,
-);
-
-test(
-  "a missing Activate receipt cannot be replaced by an active fence",
-  () =>
-    drill((site, host) =>
-      Effect.gen(function* () {
-        yield* activateSite(site, host);
-        const { storage } = yield* site.snapshot;
-        expect(storage["handover:receipt:2"]).toBeDefined();
-        yield* site.loadSnapshot({
-          ...storage,
-          "handover:receipt:2": undefined,
-        });
-        expect(
-          (yield* site.snapshot).storage["handover:receipt:2"],
-        ).toBeUndefined();
-        yield* host.restart;
-        const before = yield* site.snapshot;
-        expect(before.storage["handover:receipt:2"]).toBeUndefined();
-        const response = yield* site.candidate.post(
-          operator,
-          { action: "Request", target: site.candidate.target },
-          scope,
-          "3",
-        );
-        expect(response.status).toBe(409);
-        expect(yield* site.snapshot).toEqual(before);
-      }),
-    ),
-  30000,
-);
-
-test(
-  "an imported coordinator refuses a changed pilot fence during Request proof",
-  () =>
-    drill((site, host) =>
-      Effect.gen(function* () {
-        const { fence } = yield* activateSite(site, host);
-        const before = yield* site.snapshot;
-        yield* site.put(scope + "/approval-fault", "publish-pilot");
-        const response = yield* site.candidate.post(
-          operator,
-          {
-            action: "Request",
-            target: site.candidate.target,
-          },
-          scope,
-          "3",
-        );
-        expect(response.status).toBe(409);
-        expect(yield* site.readRelease).not.toEqual(fence);
-        expect((yield* site.snapshot).storage).toEqual(before.storage);
-      }),
-    ),
-  30_000,
-);
-
-test(
-  "an identical pilot rewrite during proof consumes no signed Import execution",
-  () =>
-    drill((site, host) =>
-      Effect.gen(function* () {
-        const pin = yield* site.stage(site.importOrder);
-        expect((yield* site.approve(pin)).status).toBe(200);
-        const before = yield* site.snapshot;
-        yield* site.put(scope + "/approval-fault", "rewrite-pilot");
-        const response = yield* site.submit(operator, pin);
-        const latest = yield* site.readRelease;
-        expect(latest.text).toBe(site.bytes);
-        expect(latest.version).not.toBe(site.firstVersion);
-        expect(response.status).toBe(409);
-        yield* host.restart;
-        expect((yield* site.snapshot).storage).toEqual(before.storage);
-        yield* site.importPilot;
-      }),
-    ),
   30_000,
 );
 
@@ -546,7 +387,6 @@ test.each(["candidate", "requester"] as const)(
             yield* client.untouched;
           }),
         keys.jwks,
-        undefined,
         "approval",
       );
     }).pipe(Effect.runPromise),
@@ -618,7 +458,6 @@ test(
             yield* next.accepted(operator, "Cancel", "cancelled");
           }),
         keys.jwks,
-        undefined,
         "approval",
       );
     }).pipe(Effect.runPromise),
@@ -743,7 +582,6 @@ test.each(["Cancel", "Observe", "refresh"])(
             expect(yield* signed()).toBe(200);
           }),
         keys.jwks,
-        undefined,
         "approval",
       );
     }).pipe(Effect.runPromise),
@@ -841,7 +679,6 @@ test(
             });
           }),
         keys.jwks,
-        undefined,
         "approval",
       );
     }).pipe(Effect.runPromise),
@@ -864,7 +701,7 @@ test(
             yield* client.approve;
             yield* client.accepted(runner, "Start", "executing");
             const before = yield* inspect;
-            yield* client.put(scope + "/approval-fault", "publish-pilot");
+            yield* client.put(scope + "/approval-fault", "publish-gateway");
             expect(yield* deliver).toBe(409);
             expect(yield* inspect).toEqual(before);
             const store = yield* host.bucket;
@@ -996,7 +833,6 @@ test(
             );
           }),
         keys.jwks,
-        undefined,
         "approval",
       );
     }).pipe(Effect.runPromise),

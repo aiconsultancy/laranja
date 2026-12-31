@@ -28,7 +28,6 @@ import { UpdateId } from "./runner.ts";
 
 export interface EnvironmentBindings {
   readonly [recoveryReader]?: RecoveryWindow;
-  readonly ENVIRONMENT_EPOCH?: string;
   readonly ENVIRONMENT_SCOPE?: string;
   readonly ENVIRONMENTS?: {
     getByName(name: string): { fetch(request: Request): Promise<Response> };
@@ -38,7 +37,6 @@ export interface EnvironmentBindings {
 
 export const configured = (env: EnvironmentBindings) =>
   recoveryReader in env ||
-  env.ENVIRONMENT_EPOCH !== undefined ||
   env.ENVIRONMENT_SCOPE !== undefined ||
   env.ENVIRONMENTS !== undefined;
 
@@ -205,8 +203,7 @@ export const environmentBinding = Effect.fn("environment.binding")(function* (
     recovery &&
     (!window ||
       typeof window.active !== "function" ||
-      typeof window.close !== "function" ||
-      env.ENVIRONMENT_EPOCH !== undefined)
+      typeof window.close !== "function")
   )
     return yield* Effect.fail(unavailable());
   const namespace = env.ENVIRONMENTS;
@@ -230,8 +227,6 @@ export const environmentBinding = Effect.fn("environment.binding")(function* (
       const token = req.headers.get("Cf-Access-Jwt-Assertion");
       if (!token) return yield* Effect.fail(error(403));
       headers.set("Cf-Access-Jwt-Assertion", token);
-      if (env.ENVIRONMENT_EPOCH !== undefined)
-        headers.set("X-Laranja-Epoch", env.ENVIRONMENT_EPOCH);
     }
     const fetch = (signal: AbortSignal) => {
       const target = namespace.getByName(scope);

@@ -22,7 +22,6 @@ const request = (url = origin + path, method = "GET", token = "signed") =>
     method,
     headers: {
       [assertion]: token,
-      "X-Laranja-Epoch": "12",
       Cookie: "irrelevant",
       Authorization: "irrelevant",
     },
@@ -76,7 +75,7 @@ test("rejects alternate routes, commands, malformed assertions and configuration
         Promise.resolve(Response.json(initialState)),
       );
       for (const invalid of [
-        request(origin + "/_handover"),
+        request(origin + "/_status"),
         request(origin + path + "?scope=elsewhere"),
         request("https://other.example.org" + path),
         request(undefined, "POST"),
@@ -126,7 +125,7 @@ test("only signed status success yields a pass and denials stay distinct from ou
   ));
 
 test(
-  "signed pre-import status distinguishes an operator from the observer and rechecks revocation",
+  "signed status before the first release distinguishes an operator from the observer and rechecks revocation",
   () =>
     Effect.runPromise(
       Effect.gen(function* () {
@@ -174,7 +173,6 @@ test(
               expect((yield* run(operator, env)).status).toBe(403);
             }),
           keys.jwks,
-          signedScope,
         );
       }),
     ),

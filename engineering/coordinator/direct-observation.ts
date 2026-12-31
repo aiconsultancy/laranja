@@ -18,9 +18,9 @@ import { Change, Environment } from "./environment.ts";
 import { recoveryClock } from "./hold-clock.ts";
 import { authenticatedActor } from "./identity.ts";
 import { Authority, commandKey, inspectJournal } from "./journal.ts";
-import { checkWriter, type TrustedBindings } from "./migration.ts";
 import { grant } from "./permissions.ts";
 import { confirmed, decide } from "./worker.ts";
+import { checkWriter, type TrustedBindings } from "./writer.ts";
 
 const verifyObservation = verifier({}, "tracked");
 const strict = { onExcessProperty: "error" } as const;
@@ -50,7 +50,6 @@ export const observeDirect = Effect.fn("coordinator.observeDirect")(function* (
   if (
     ctx.id.name !== scope ||
     target.generation !== 1 ||
-    bindings.HANDOVER !== undefined ||
     request.method !== "POST"
   )
     return deny();
@@ -119,7 +118,7 @@ export const observeDirect = Effect.fn("coordinator.observeDirect")(function* (
     );
   if (!snapshot()) return conflict();
   if (!settled) {
-    yield* checkWriter(kv, bindings, request, scope);
+    yield* checkWriter(bindings);
     if (
       !(yield* confirmed(bindings, target).pipe(
         Effect.mapError(() => deny(503)),

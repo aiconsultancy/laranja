@@ -116,7 +116,6 @@ test.each([human, "service:recovery.access"])(
                   human,
                   { action: "Reconcile", target: live },
                   Scope.make("example/other/production"),
-                  undefined,
                   "/_recovery",
                 )).status,
               ).toBe(403);
@@ -125,7 +124,6 @@ test.each([human, "service:recovery.access"])(
                   human,
                   { action: "Reconcile", target: live, healthy: true },
                   scope,
-                  undefined,
                   "/_recovery",
                 )).status,
               ).toBe(400);
@@ -247,7 +245,6 @@ test.each([human, "service:recovery.access"])(
               expect((yield* reconcile).status).toBe(409);
             }),
           keys.jwks,
-          undefined,
           "lose-provider-reply",
         );
       }),
@@ -403,7 +400,6 @@ test(
             expect(yield* inspect).toEqual(before);
           }),
         keys.jwks,
-        undefined,
         "approval",
       );
     }).pipe(Effect.runPromise),

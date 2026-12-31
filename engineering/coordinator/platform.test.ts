@@ -779,7 +779,6 @@ test.each(["publish-on-selection", "replace-on-selection"] as const)(
         yield* withRuntime(
           (host) => platform(host, keys, fault),
           keys.jwks,
-          undefined,
           "approval",
         );
       }),

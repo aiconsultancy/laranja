@@ -47,7 +47,7 @@ const scenarios = [
   "lost pointer reply",
   "stalled dispatch",
   "provider drift",
-  "late pilot",
+  "late gateway release",
   "replacement operator",
   "replacement operator loses reply",
   "replacement operator expires",
@@ -168,8 +168,7 @@ const rehearse = Effect.fnUntraced(function* (
       changeScope: { organizationId: "example", projectId: "app" },
     },
   };
-  const act = (body: unknown) =>
-    post(human, body, scope, undefined, "/_environment");
+  const act = (body: unknown) => post(human, body, scope, "/_environment");
   const environment = Effect.gen(function* () {
     return yield* Schema.decodeUnknownEffect(EnvironmentView)(
       yield* result(yield* act({})),
@@ -293,9 +292,9 @@ const rehearse = Effect.fnUntraced(function* (
     yield* put(pointerKey(scope), yield* json(live));
     expect(yield* status).toEqual({ attempts: 2, switches: 2, target: live });
   }
-  if (scenario === "late pilot") {
+  if (scenario === "late gateway release") {
     const before = yield* inspect;
-    yield* client.put(scope + "/approval-fault", "publish-pilot");
+    yield* client.put(scope + "/approval-fault", "publish-gateway");
     const refused = yield* start;
     expect(yield* Effect.promise(() => store.head("release"))).not.toBeNull();
     expect(yield* inspect).toEqual(before);
@@ -478,7 +477,6 @@ const rehearse = Effect.fnUntraced(function* (
           observer,
           { target: live, observedAt },
           scope,
-          undefined,
           "/_observation",
         )).status,
       ).toBe(200);
@@ -988,13 +986,12 @@ test.each(scenarios)(
         yield* withRuntime(
           (host) => rehearse(host, keys, scenario),
           keys.jwks,
-          undefined,
           scenario === "lost reply" ||
             scenario === "replacement operator loses reply"
             ? "lose-provider-reply"
             : scenario.startsWith("rewind") ||
                 scenario === "refresh after claim" ||
-                scenario === "late pilot" ||
+                scenario === "late gateway release" ||
                 scenario === "occupied manifest" ||
                 scenario === "stalled dispatch" ||
                 scenario === "replacement operator expires"

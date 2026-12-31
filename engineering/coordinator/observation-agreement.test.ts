@@ -32,7 +32,7 @@ const exercise = Effect.fnUntraced(function* (
     ...target,
     generation: Target.fields.generation.make(1),
   });
-  const view = post(human, {}, scope, undefined, "/_environment").pipe(
+  const view = post(human, {}, scope, "/_environment").pipe(
     Effect.flatMap(success),
     Effect.flatMap(Schema.decodeUnknownEffect(EnvironmentView)),
   );

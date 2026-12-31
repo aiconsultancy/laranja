@@ -138,7 +138,6 @@ export function rehearsal<E>(
         yield* withRuntime(
           (runtime) => run(runtime, keys),
           keys.jwks,
-          undefined,
           "direct",
         );
       }),
@@ -177,7 +176,6 @@ export function directNamespace(host: CoordinatorRuntime) {
                 name !== scope ||
                 request.url !== "https://coordinator.invalid/_environment" ||
                 request.method !== "POST" ||
-                request.headers.has("X-Laranja-Epoch") ||
                 request.headers.get("content-type") !== "application/json" ||
                 !token
               )

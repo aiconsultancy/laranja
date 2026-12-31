@@ -262,12 +262,6 @@ export function* slots(kv: JournalReader, prefix: string) {
 
 export const recoveryHoldKey = "recovery:hold";
 const commandPrefixes = ["admit:", "Approve:", "Start:", "Observe:", "Cancel:"];
-export function hasJournal(kv: JournalReader) {
-  return ["order:", ...commandPrefixes, "refresh:", "recovery:"].some(
-    (prefix) => Array.from(kv.list({ prefix, limit: 1 })).length > 0,
-  );
-}
-
 // On a frozen export, every auxiliary record must belong to a command
 // that replay checks. Chronology validates its contents and phase, including
 // rejection of recoveries on cancelled or incompatible admissions.

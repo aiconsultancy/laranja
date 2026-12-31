@@ -241,7 +241,7 @@ const pendingServing = Effect.fnUntraced(function* (
       changeScope: { organizationId: "example", projectId: "app" },
     },
   });
-  const pending = yield* second.post(human, {}, scope, undefined, "/_status");
+  const pending = yield* second.post(human, {}, scope, "/_status");
   yield* second.configure(second.rules);
   expect(pending.headers.has(releaseServingByHeader)).toBe(false);
   expect(yield* success(pending)).toMatchObject({
@@ -287,7 +287,6 @@ test.each([
         yield* withRuntime(
           (host) => rehearse(host, keys),
           keys.jwks,
-          undefined,
           "serving",
         );
       }),

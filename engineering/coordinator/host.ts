@@ -22,18 +22,6 @@ import { canPrepareDelivery } from "./desired.ts";
 import { Change, Environment, inFlight, rollbackPlan } from "./environment.ts";
 import { history } from "./history.ts";
 import { recoveryHoldKey, rollbackRecovery, started } from "./journal.ts";
-import {
-  afterPredecessor,
-  approveOrder,
-  switchJournal,
-  canSeed,
-  checkWriter,
-  handoverReceipt,
-  importStatus,
-  importedOperations,
-  migrate,
-  type TrustedBindings,
-} from "./migration.ts";
 import { platformPreflight } from "./platform.ts";
 import { reconcile } from "./reconcile.ts";
 import { resumeRollback } from "./rollback-recovery.ts";
@@ -44,6 +32,13 @@ import {
   validApplied,
 } from "./view.ts";
 import { confirmed, decide, deliver, execution, seed } from "./worker.ts";
+import {
+  afterPredecessor,
+  canSeed,
+  checkWriter,
+  switchJournal,
+  type TrustedBindings,
+} from "./writer.ts";
 
 const sameTarget = Schema.toEquivalence(Schema.NullOr(Target));
 const samePlan = Schema.toEquivalence(Target.fields.plan);
@@ -78,15 +73,6 @@ const command = Effect.fnUntraced(function* (
     let checked = yield* current(control, session);
     if (!switchJournal(kv, target.scope, checked, session)) return deny(409);
     const recheck = Effect.fnUntraced(function* (inspect: typeof writer) {
-      // Start may predate a loss of Import custody. Recheck before any
-      // external write, but allow readback of an already landed switch.
-      if (
-        importedOperations(kv, target.scope, {
-          now: checked,
-          policy: session,
-        })?.has(target.operation) !== false
-      )
-        return yield* Effect.fail(deny(409));
       yield* writer;
       const admission = Effect.andThen(inspect, writer);
       const proof: { now: number; validAt?: (at: number) => boolean } =
@@ -286,7 +272,7 @@ const command = Effect.fnUntraced(function* (
   return yield* Effect.try({
     try: () =>
       storage.transactionSync(() => {
-        if (action !== "Request" || !canSeed(kv, bindings)) return deny(409);
+        if (action !== "Request" || !canSeed(kv)) return deny(409);
         const fresh = seed(kv, target.scope, initialState, true);
         if (!fresh.ok) throw fresh;
         const initial = kv.get("state");
@@ -355,7 +341,7 @@ const refresh = Effect.fnUntraced(function* (
     !(yield* confirmed(bindings, target))
   )
     return deny(409);
-  yield* checkWriter(kv, bindings, request, target.scope);
+  yield* checkWriter(bindings);
   const report = yield* observation(kv, bindings.CONTROL, session);
   if (
     report.observedAt !== input.observedAt ||
@@ -396,9 +382,9 @@ const recover = Effect.fnUntraced(function* (
   });
   switch (action) {
     case "ResumeRollback":
-      return yield* resumeRollback(ctx, bindings, request, session);
+      return yield* resumeRollback(ctx, bindings, session);
     case "Reconcile":
-      return yield* reconcile(ctx, bindings, request, session);
+      return yield* reconcile(ctx, bindings, session);
     case "History":
     case "Rebuild":
       return yield* history(ctx, bindings, session, action);
@@ -414,16 +400,9 @@ const run = Effect.fnUntraced(function* (
 ) {
   const path = new URL(request.url).pathname;
   // Only the isolated recovery rehearsal can set this stop. A malformed
-  // record still fences admission, delivery, platform and handover writes.
+  // record still fences admission, delivery and platform writes.
   if (path !== "/_serving" && ctx.storage.kv.get(recoveryHoldKey) !== undefined)
     return deny(409);
-  if (path === "/_handover") return yield* migrate(ctx, bindings, request);
-  if (path === "/_handover-approval")
-    return yield* approveOrder(ctx, bindings, request);
-  if (path === "/_handover-receipt")
-    return yield* handoverReceipt(ctx, bindings, request);
-  if (path === "/_import-status")
-    return yield* importStatus(ctx, bindings, request);
   const body = yield* Effect.tryPromise({
     try: () => request.text(),
     catch: () => deny(400),
@@ -461,9 +440,8 @@ const execute = Effect.fnUntraced(function* (
   const { kv } = storage;
   const saved = kv.get("state");
   if (saved === undefined) {
-    // A denied writer, orphaned execution or damaged installation must
-    // leave the environment available for the real handover.
-    if (intent.action !== "Request" || !canSeed(kv, bindings)) return deny(409);
+    // A denied writer or damaged installation must leave storage empty.
+    if (intent.action !== "Request" || !canSeed(kv)) return deny(409);
   } else {
     if (
       !Schema.is(Environment.definition.state)(saved) ||
@@ -476,21 +454,8 @@ const execute = Effect.fnUntraced(function* (
       return prior;
     }
   }
-  const writer = checkWriter(kv, bindings, request, scope);
+  const writer = checkWriter(bindings);
   yield* writer;
-  // Legacy admissions remain replayable and cancellable. Never advance
-  // a reservation into a switch the provider may already have consumed.
-  if (
-    (intent.action === "Request" ||
-      intent.action === "Rollback" ||
-      intent.action === "Approve" ||
-      intent.action === "Start") &&
-    importedOperations(kv, scope, {
-      now: yield* Clock.currentTimeMillis,
-      policy: session,
-    })?.has(intent.target.operation) !== false
-  )
-    return deny(409);
   return yield* command(ctx, bindings, session, writer, saved);
 });
 

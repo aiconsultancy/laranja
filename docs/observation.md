@@ -114,6 +114,6 @@ By default the coordinator observer uses the same window and reports only agreem
 
 ## Release the observation contract
 
-Ship the gateway, CLI and MCP client from the same revision. Upgrade the coordinator observer’s checkout before any live handover. An older observer takes one sample and can still settle a healthy release as failed. An empty environment and a missing, expired or revoked report for a reader use new action names. Mixed revisions can reject these replies during decoding. A decoding error leaves health unknown.
+Ship the gateway, CLI and MCP client from the same revision. Upgrade the coordinator observer’s checkout first. An older observer takes one sample and can still settle a healthy release as failed. An empty environment and a missing, expired or revoked report for a reader use new action names. Mixed revisions can reject these replies during decoding. A decoding error leaves health unknown.
 
 The [standard rolling update](gateway-updates.md) requires compatible contracts, so exclude this change from that path. For a controlled installation, pause observation submissions and drain clients before switching the gateway and replacing the clients. Check the same reader and verifier views through all three clients before resuming probes. If checks fail, keep submissions paused and restore the matching gateway and clients together. Keep the independent recovery CLI and receipt available throughout.

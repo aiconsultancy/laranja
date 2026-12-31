@@ -15,11 +15,10 @@ import {
   type DirectIntent,
 } from "./direct-reservation.ts";
 import { Change, Environment } from "./environment.ts";
-import { currentHandover } from "./handover.ts";
 import { recoveryHoldKey } from "./host.ts";
 import { commandKey, JournalEntry, journalKey } from "./journal.ts";
-import { checkWriter, hasImport, type TrustedBindings } from "./migration.ts";
 import { decide } from "./worker.ts";
+import { checkWriter, type TrustedBindings } from "./writer.ts";
 
 export const directHold = "recovery:direct-hold";
 export const currentFolder = "direct:current";
@@ -181,9 +180,7 @@ export function directOwner(kv: SyncKvStorage) {
     Option.isSome(original) &&
     samePointer(original.value, initialState) &&
     kv.get(recoveryHoldKey) === undefined &&
-    kv.get(directHold) === undefined &&
-    currentHandover(kv) === null &&
-    !hasImport(kv)
+    kv.get(directHold) === undefined
   );
 }
 
@@ -217,8 +214,6 @@ function exactJournal(kv: SyncKvStorage, decisions: readonly string[]) {
     "Start:",
     "Observe:",
     "Cancel:",
-    "handover:",
-    "migration:",
     "recovery:",
     "refresh:",
   ])
@@ -361,12 +356,7 @@ export const admitDirect = Effect.fn("coordinator.admitDirect")(function* (
   const { kv } = storage;
   const { scope } = intent.target;
   const before = stateOf(kv.get("state"));
-  if (
-    scope !== id.name ||
-    bindings.HANDOVER !== undefined ||
-    !isolated(kv) ||
-    Option.isNone(before)
-  )
+  if (scope !== id.name || !isolated(kv) || Option.isNone(before))
     return deny(409);
   const prepared = yield* prepareDirectAdmission(
     {
@@ -384,7 +374,7 @@ export const admitDirect = Effect.fn("coordinator.admitDirect")(function* (
     intent,
   );
   yield* beforeAdmission;
-  yield* checkWriter(kv, bindings, request, scope);
+  yield* checkWriter(bindings);
   const clock = yield* Clock.Clock;
   return yield* Effect.try({
     try: () =>

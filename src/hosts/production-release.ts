@@ -1,6 +1,6 @@
 import { Effect, Schema } from "effect";
 
-import { decodeFence, initialState, State } from "../release/index.ts";
+import { initialState, State } from "../release/index.ts";
 import type { ConnectedEnvironment } from "./environment-binding.ts";
 import { ReleaseServingTime } from "./environment-contract.ts";
 import { error, get } from "./preview-receipt.ts";
@@ -29,11 +29,7 @@ export const readPilotRelease = Effect.fn("gateway.state")(function* (
 ) {
   const item = yield* readRelease(store);
   if (!item) return { state: initialState, etag: undefined };
-  const state = yield* decodeState(item.body).pipe(
-    Effect.catchTag("SchemaError", () =>
-      decodeFence(item.body).pipe(Effect.andThen(Effect.fail(error(409)))),
-    ),
-  );
+  const state = yield* decodeState(item.body);
   // R2 supplies the timestamp for this same object version. Round forward to
   // the next second to cover upload metadata with whole-second precision.
   const uploaded = item.uploaded?.getTime();
@@ -59,11 +55,5 @@ export const servingState = Effect.fn("gateway.servingState")(function* (
 ) {
   const item = yield* readRelease(store);
   if (!item) return null;
-  const { body } = item;
-  const state = yield* decodeState(body).pipe(
-    Effect.catchTag("SchemaError", () =>
-      Effect.map(decodeFence(body), (fence) => fence.pointer),
-    ),
-  );
-  return state;
+  return yield* decodeState(item.body);
 });

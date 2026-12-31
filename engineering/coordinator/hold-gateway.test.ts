@@ -45,24 +45,17 @@ export type GatewayContract = [
   IncidentOnly<typeof GatewayEvidencePin.Type>,
 ];
 
-test("the held application must have a fresh writer with no handover or import", () => {
+test("the held application must have started empty", () => {
   const values = new Map<string, unknown>([["original", initialState]]);
-  expect(freshApplicationWriter(values, false, undefined)).toBe(true);
-  expect(freshApplicationWriter(values, true, undefined)).toBe(false);
-  expect(
-    freshApplicationWriter(values, false, "studio/welcome/production"),
-  ).toBe(false);
-  values.set("handover:fence", {});
-  expect(freshApplicationWriter(values, false, undefined)).toBe(false);
-  values.delete("handover:fence");
+  expect(freshApplicationWriter(values)).toBe(true);
   values.set("original", {
     generation: 1,
     current: "c".repeat(64),
     previous: null,
   });
-  expect(freshApplicationWriter(values, false, undefined)).toBe(false);
+  expect(freshApplicationWriter(values)).toBe(false);
   values.delete("original");
-  expect(freshApplicationWriter(values, false, undefined)).toBe(false);
+  expect(freshApplicationWriter(values)).toBe(false);
 });
 
 test("only a witnessed installation and its exact first promotion can establish a gateway base", () =>

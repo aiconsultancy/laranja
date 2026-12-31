@@ -8,13 +8,13 @@ import {
   EnvironmentView,
 } from "../../src/hosts/environment-contract.ts";
 import { projectCommand } from "../../src/hosts/project-cli.ts";
-import { Principal, State, initialState } from "../../src/release/index.ts";
+import { Principal, initialState } from "../../src/release/index.ts";
 import { Target } from "./delivery.ts";
 import { matchesDesired, manifestKey, pointerKey } from "./desired.ts";
 import { Scope } from "./environment.ts";
 import { identities } from "./identity-fixture.ts";
 import { HistoryRow } from "./journal.ts";
-import { verifyPilot } from "./proof.ts";
+import { verifyRetained } from "./proof.ts";
 import { type CoordinatorRuntime, withRuntime } from "./runtime.ts";
 import {
   approver,
@@ -139,17 +139,15 @@ const release = Effect.fnUntraced(function* (
   // The admitted release stays recoverable after the source moves, but a
   // missing proof must fail the retained-byte check.
   expect((yield* move).selection?.current).toBe(false);
-  const retained = yield* Schema.decodeEffect(State)({
-    generation: live.generation,
-    current: live.plan.release,
-    currentEvidence: evidence,
-    previous: null,
-  });
-  yield* verifyPilot(store, retained);
-  yield* Effect.promise(() => store.delete("verified/" + evidence));
-  expect((yield* Effect.flip(verifyPilot(store, retained))).reason).toBe(
-    "missing",
+  const retained = verifyRetained(
+    store,
+    live.plan.release,
+    live.plan.evidence,
+    live.generation,
   );
+  yield* retained;
+  yield* Effect.promise(() => store.delete("verified/" + evidence));
+  expect((yield* Effect.flip(retained)).reason).toBe("missing");
 });
 
 test.each(cases)(
@@ -501,7 +499,6 @@ test(
               ).toMatchObject({ result: "verified" });
             }),
           keys.jwks,
-          undefined,
           "origin",
         );
       }),
