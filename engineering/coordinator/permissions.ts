@@ -41,6 +41,7 @@ export const Rules = Schema.Struct({
 
 type Action =
   | "Request"
+  | "GatewayRecovery"
   | "Rollback"
   | "Approve"
   | "Start"
@@ -158,13 +159,15 @@ export function grant(
   const result = { principal };
 
   if (
+    action === "GatewayRecovery" ||
     action === "Rollback" ||
     (action === "Deliver" && isRollback(target.plan))
   ) {
-    return directRole(rules, principal, target) &&
-      !isRunner &&
-      !isObserver &&
-      grants.some(admin)
+    if (isRunner || isObserver || !grants.some(admin)) return;
+    if (principal.startsWith("user:"))
+      return matchesProject(policy, target) ? result : undefined;
+    // The separate gateway hold and consent contracts retain their own policy.
+    return action !== "GatewayRecovery" && directRole(rules, principal, target)
       ? result
       : undefined;
   }
@@ -224,7 +227,7 @@ export function grant(
 // historical verifier, not an approver under the rollback policy.
 type Actor = typeof Principal.Type;
 export type RequiredGrant = {
-  readonly direct?: true;
+  readonly direct?: boolean;
   readonly principal: Actor;
   readonly target: typeof Target.Type;
 } & (
@@ -233,7 +236,7 @@ export type RequiredGrant = {
       action: "Rollback";
       replacing?: { actor: Actor; reserved: typeof Target.Type };
     }
-  | { action: "Approve" | "Start" | "Observe" | "Cancel" }
+  | { action: "Approve" | "Start" | "Observe" | "Cancel" | "GatewayRecovery" }
 );
 const sameTarget = Schema.toEquivalence(Target);
 const sameDelegation = Schema.toEquivalence(Schema.UndefinedOr(Delegation));
@@ -260,7 +263,7 @@ export function possibleGrant(
       return false;
     // A prior executor can become ineligible under unchanged rules by
     // expiring. A later retry by the same successor needs a fresh grant.
-    if (grant(rules, actor, "Rollback", reserved, at)) {
+    if (grant(rules, actor, "Cancel", reserved, at)) {
       const row = rules.expiries.find((entry) => entry.principal === actor);
       if (!row || row.expires > through) return false;
       at = row.expires;
@@ -341,7 +344,9 @@ export function compatibleGrants(facts: readonly GrantFact[]) {
     if (
       facts.some(
         ({ required }) =>
-          required.direct &&
+          (required.direct ||
+            (required.action === "Rollback" &&
+              required.principal.startsWith("service:"))) &&
           required.principal === nomination.agent &&
           required.target.operation === nomination.operation,
       )

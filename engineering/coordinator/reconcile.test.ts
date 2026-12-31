@@ -29,9 +29,9 @@ const provider = Effect.fnUntraced(function* (host: CoordinatorRuntime) {
   return yield* json(response);
 });
 
-test(
-  "an admin can acknowledge a lost switch reply after expiry and leave observation independent",
-  () =>
+test.each([human, "service:recovery.access"])(
+  "%s can acknowledge a lost switch reply after expiry and leave observation independent",
+  (admin) =>
     Effect.runPromise(
       Effect.gen(function* () {
         const keys = yield* identities();
@@ -159,9 +159,27 @@ test(
                 );
                 return entries.map((entry) => entry?.version);
               });
+              if (admin !== human)
+                yield* configure({
+                  ...expired,
+                  policy: {
+                    ...expired.policy,
+                    members: [
+                      ...expired.policy.members,
+                      { principal: admin, team: "ops" },
+                    ],
+                  },
+                  expiries: [
+                    ...expired.expiries,
+                    {
+                      principal: admin,
+                      expires: (yield* Clock.currentTimeMillis) + 600_000,
+                    },
+                  ],
+                });
               const before = yield* versions;
               const checkReply = Effect.gen(function* () {
-                const response = yield* reconcile;
+                const response = yield* recovery(admin, "Reconcile", live);
                 expect(response.status).toBe(200);
                 expect(yield* json(response)).toEqual({
                   result: "awaiting-observation",

@@ -4,6 +4,7 @@ import { strictEqual } from "node:assert";
 import { type Brand, Effect, Schema, type SchemaAST } from "effect";
 
 import { Principal } from "../../src/hosts/access.ts";
+import { reconciliation } from "./authority.ts";
 import { Target } from "./delivery.ts";
 import { request } from "./fixture.ts";
 import { Authority } from "./journal.ts";
@@ -338,7 +339,7 @@ test("journalled authority carries the exact policy version without tokens", () 
     }),
   ));
 
-test("an operation nomination precludes direct handover across generations and policy replacement", () => {
+test("an operation nomination precludes direct handover and rollback across generations and policy replacement", () => {
   const original = decodeTarget(target);
   strictEqual(original._tag, "Some");
   const next = decodeTarget({ ...target, generation: target.generation + 1 });
@@ -355,7 +356,7 @@ test("an operation nomination precludes direct handover across generations and p
       delegation: expectedDelegation.value,
     },
   };
-  for (const action of ["Cancel", "Approve"] as const) {
+  for (const action of ["Cancel", "Approve", "Rollback"] as const) {
     const required = {
       action,
       target: next.value,
@@ -374,4 +375,47 @@ test("an operation nomination precludes direct handover across generations and p
   } satisfies GrantFact;
   expect(possibleGrant(rules.value, ordinary.required, 100, 110)).toBe(true);
   expect(compatibleGrants([ordinary, delegated])).toBe(true);
+});
+
+test("replay preserves the original human Reconcile grant across a project mismatch", () => {
+  const selected = decodeTarget(target);
+  const rules = decodeRules({
+    ...configured,
+    policy: {
+      ...policy,
+      changeScope: { organizationId: "example", projectId: "unrelated" },
+      members: [...policy.members, { principal: agent, team: "ops" }],
+    },
+    delegations: [],
+  });
+  strictEqual(selected._tag, "Some");
+  strictEqual(rules._tag, "Some");
+  for (const operator of [owner, agent]) {
+    const receipt = {
+      operator,
+      target: selected.value,
+      acknowledgedAt: 105,
+      authority: { expires: 200, policyVersion: "v1" },
+    };
+    const use = reconciliation({ get: () => receipt }, selected.value, 100, 110)
+      ?.steps[0];
+    const required = use?.grants[0];
+    if (!use || !required) throw new Error("Missing reconciliation grant");
+    expect(possibleGrant(rules.value, required, use.from, use.through)).toBe(
+      operator === owner,
+    );
+  }
+});
+
+test("a service application grant does not confer separate gateway authority", () => {
+  const rules = {
+    policy: {
+      ...policy,
+      members: [...policy.members, { principal: agent, team: "ops" }],
+    },
+    delegations: [],
+  };
+  expect(decide(agent, "Rollback", rules)).toEqual({ principal: agent });
+  expect(decide(agent, "GatewayRecovery", rules)).toBeUndefined();
+  expect(decide(owner, "GatewayRecovery", rules)).toEqual({ principal: owner });
 });

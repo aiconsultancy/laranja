@@ -98,6 +98,25 @@ test.each([false, true])(
           );
           yield* configure(nominated);
           expect((yield* resume).status).toBe(403);
+          const delegation = {
+            id: "nomination",
+            delegator: "user:owner",
+            team: "ops",
+            generation: rollback.generation,
+            plan: rollback.plan,
+            agent,
+            operation: rollback.operation,
+            expires,
+          };
+          yield* configure({ ...nominated, delegations: [delegation] });
+          expect((yield* send(agent, "Deliver")).status).toBe(403);
+          expect((yield* resume).status).toBe(403);
+          yield* configure({
+            ...nominated,
+            revoked: [agent],
+            delegations: [{ ...delegation, agent: successor }],
+          });
+          expect((yield* resume).status).toBe(403);
           yield* configure({ ...nominated, revoked: [agent] });
           expect((yield* send(agent, "Deliver")).status).toBe(403);
           expect((yield* resume).status).toBe(200);
@@ -108,10 +127,11 @@ test.each([false, true])(
           expect((yield* send(agent, "Deliver")).status).toBe(200);
         }
         expect(yield* readOrigin(yield* host.origin, scope)).toEqual(restored);
-        expect(
-          (yield* candidate.recovery(successor, "Reconcile", restored, "3"))
-            .status,
-        ).toBe(200);
+        if (!replace)
+          expect(
+            (yield* candidate.recovery(successor, "Reconcile", restored, "3"))
+              .status,
+          ).toBe(200);
         const observe = Effect.fnUntraced(function* (who: string) {
           yield* site.put(scope + "/observation", {
             observer: who,
@@ -121,22 +141,36 @@ test.each([false, true])(
           });
           return (yield* send(who, "Observe")).status;
         });
-        if (!replace) {
-          yield* configure({
-            ...rules,
-            observer: successor,
-            policy: {
-              ...rules.policy,
-              members: rules.policy.members.filter(
-                (row) => row.principal !== successor,
-              ),
-            },
-          });
-          expect(yield* observe(successor)).toBe(409);
-          yield* configure(rules);
-        }
+        yield* configure({
+          ...rules,
+          observer: successor,
+          policy: {
+            ...rules.policy,
+            members: rules.policy.members.filter(
+              (row) => row.principal !== successor,
+            ),
+          },
+        });
+        expect(yield* observe(successor)).toBe(409);
+        yield* configure(rules);
         expect(yield* observe(observer)).toBe(200);
         yield* host.restartWithOrigin;
+        const observedAt = yield* Clock.currentTimeMillis;
+        yield* site.put(scope + "/observation", {
+          observer,
+          target: restored,
+          healthy: true,
+          observedAt,
+        });
+        expect(
+          (yield* candidate.post(
+            observer,
+            { target: restored, observedAt },
+            scope,
+            "3",
+            "/_observation",
+          )).status,
+        ).toBe(200);
         for (const action of ["Rebuild", "History"] as const) {
           const response = yield* candidate.recovery(
             successor,

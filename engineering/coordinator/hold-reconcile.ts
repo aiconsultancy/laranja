@@ -318,7 +318,7 @@ function checkRecovery(
       (a) =>
         a.delegation || a.policyVersion !== policyVersion || a.expires <= now,
     ) ||
-    !grant(rules, approver, "Rollback", target, now)
+    !grant(rules, approver, "GatewayRecovery", target, now)
   )
     return deny(409);
 

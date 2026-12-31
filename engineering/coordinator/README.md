@@ -1221,7 +1221,10 @@ precludes direct recovery by that agent even if the generation changes.
 The runner and observer cannot act as admins. Keep the observer separate
 from the initiating, replacement and reconciling operators across rotations.
 After a service acts, retain a coordinator that understands its receipts.
-Older versions can refuse recovery or replay. Run
+Earlier hosts reject this history and block subsequent releases and Restore.
+Verify that the project in changeScope matches the production scope before
+upgrading. Existing human reconciliation receipts retain their original
+permission check. Run
 `bun test service-recovery.test.ts` for both paths through the production origin.
 
 Run `bun test rollback.test.ts` here. This local rehearsal calls the private [signed host](host.ts) directly. It needs a valid Access assertion, the coordinator, the archive, the provider and an independent observer. It works without the dashboard, the active preview, the Change journal or the original publisher.
@@ -1233,7 +1236,7 @@ Run `bun test rollback.test.ts` here. This local rehearsal calls the private [si
 
 ### If the rollback operator loses access
 
-Use the private signed host. Keep the original account revoked. Read the executing target from the accepted rollback. It must include the same scope, operation, **new** generation and complete retained plan. An expired login alone does not qualify while the original operator still has a rollback grant.
+Use the private signed host. Keep the original account revoked. Read the executing target from the accepted rollback. It must include the same scope, operation, **new** generation and complete retained plan. An expired login or conflicting delegation alone does not qualify while the original operator still holds active production Admin access.
 
 1. Check the provider and desired state. If a switch may already have reached the provider, use Reconcile below. If its outcome is uncertain, keep the writer fenced until the provider confirms the target.
 2. In the trusted `<scope>/rules` record set `rollbackRecovery` to `{ target, successor, expires }`. Use the executing target, the chosen direct production Admin principal and a short expiry in Unix milliseconds. Preserve the rest of the rules. Only the trusted policy operator can issue this nomination.
@@ -1300,7 +1303,7 @@ This separate check emits a negative report only if **every sample** in a fresh 
 
 Persistent HTTP errors, redirects and varying files still leave the release in flight. There is no automatic rollback.
 
-On success, check the target and negative result against the reviewed decision, then use the same trusted publisher and signed Observe procedure above. If the report expires, repeat the measurement. Check the failed receipt before a separately authorised direct Admin starts [independent static rollback](#independent-static-rollback). The observer cannot request rollback. Verify the retained files under the new generation with the ordinary observer. This procedure cannot recover a missing archive or a disputed provider switch.
+On success, check the target and negative result against the reviewed decision, then use the same trusted publisher and signed Observe procedure above. If the report expires, repeat the measurement. Check the failed receipt before a separately authorised direct Admin starts [independent static rollback](#independent-static-rollback). The currently assigned observer cannot request rollback. Verify the retained files under the new generation with the ordinary observer. This procedure cannot recover a missing archive or a disputed provider switch.
 
 ## Production clients
 

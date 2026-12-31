@@ -637,7 +637,6 @@ function rollbackWindow(
       [
         {
           action: "Rollback",
-          direct: true,
           principal: actor,
           target: reserved,
         },
@@ -649,7 +648,6 @@ function rollbackWindow(
       policyUse(recovery.authority, recovery.recordedAt, recovery.recordedAt, [
         {
           action: "Rollback",
-          direct: true,
           principal: recovery.operator,
           target,
           replacing: { actor, reserved },
@@ -801,7 +799,14 @@ export function reconciliation(
       operator: saved.operator,
       steps: [
         policyUse(saved.authority, saved.acknowledgedAt, saved.acknowledgedAt, [
-          { action: "Cancel", direct: true, principal: saved.operator, target },
+          // Human receipts predate the project check. Replay their original
+          // Cancel grant. Service receipts always required a direct role.
+          {
+            action: "Cancel",
+            direct: saved.operator.startsWith("service:"),
+            principal: saved.operator,
+            target,
+          },
         ]),
       ],
     };

@@ -583,7 +583,7 @@ function admittedOperator(recovery: Recovery, now: typeof Timestamp.Type) {
   } = recovery;
   return (
     (replacedAt === null || replacedAt <= now) &&
-    grant(rules, operator, "Rollback", target, now) &&
+    grant(rules, operator, "GatewayRecovery", target, now) &&
     grant(rules, rules.observer, "Observe", target, now)
   );
 }

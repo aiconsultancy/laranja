@@ -77,9 +77,11 @@ export const resumeRollback = Effect.fn("coordinator.resumeRollback")(
       return deny(409);
     const { generation } = entry.input;
     const reserved = Target.make({ ...target, generation });
+    // A conflicting delegation can block Rollback while the original
+    // still has Admin access. Only loss of Admin permits replacement.
     const permitted = (now: number) =>
       nomination.expires > now &&
-      !grant(rules, state.executor, "Rollback", reserved, now);
+      !grant(rules, state.executor, "Cancel", reserved, now);
     const writer = checkWriter(kv, bindings, request, scope);
     const clock = yield* Clock.Clock;
     let checked = yield* current(bindings.CONTROL, session);
