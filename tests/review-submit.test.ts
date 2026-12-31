@@ -642,7 +642,7 @@ test("critical evidence requires three independent current reviews after restart
     expect((yield* verify(db).pipe(Effect.flip)).phase).toBe("verify");
   }).pipe(Effect.scoped, Effect.runPromise));
 
-// Both attempts were recorded, so the evidence check must refuse them.
+// All three attempts were recorded, so the evidence check must refuse them.
 test.each([
   ["objects", "changes-requested", authors],
   ["is inconclusive", "inconclusive", authors],
