@@ -60,10 +60,23 @@ variable "private_candidate" {
   }
 }
 variable "enable_verified_promotion" {
-  description = "Create dedicated verifier and production administrator service tokens for this site."
+  description = "Enable separate verifier and production administrator identities for this site."
   type        = bool
   default     = false
   nullable    = false
+}
+variable "external_verifier" {
+  description = "Public identifiers supplied by the independent verifier. Never supply its secret."
+  type        = object({ id = string, client_id = string })
+  default     = null
+  validation {
+    condition = var.external_verifier == null ? true : (
+      (var.enable_verified_promotion || var.retain_release_tokens) &&
+      can(regex("^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$", var.external_verifier.id)) &&
+      can(regex("^[A-Za-z0-9_-]+[.]access$", var.external_verifier.client_id))
+    )
+    error_message = "Use the verifier token UUID and Access client ID only during promotion or detachment."
+  }
 }
 variable "enable_runner_updates" {
   type     = bool
@@ -127,11 +140,25 @@ resource "cloudflare_r2_bucket" "site" {
   force_destroy = false
   lifecycle { prevent_destroy = true }
 }
+data "cloudflare_zero_trust_access_service_token" "verifier" {
+  count            = var.enable_verified_promotion && var.external_verifier != null ? 1 : 0
+  account_id       = var.account_id
+  service_token_id = var.external_verifier.id
+  lifecycle {
+    postcondition {
+      condition = (
+        self.id == var.external_verifier.id && self.client_id == var.external_verifier.client_id &&
+        self.enabled && try(timecmp(self.expires_at, plantimestamp()) > 0, false)
+      )
+      error_message = "The external verifier must match the nominated account token and be active."
+    }
+  }
+}
 resource "cloudflare_zero_trust_access_service_token" "client" {
-  for_each = merge(
+  for_each = { for role, grants in merge(
     var.retain_release_tokens ? merge(local.preview_roles, local.release_roles) : local.clients_enabled,
     var.retain_observer_token ? { observer = { preview = null, production = null } } : {}
-  )
+  ) : role => grants if role != "verifier" || var.external_verifier == null }
   account_id = var.account_id
   name       = "${local.name}-${each.key}"
   duration   = "2160h"
@@ -145,8 +172,8 @@ resource "cloudflare_zero_trust_access_application" "site" {
   lifecycle {
     precondition {
       condition = (
-        length(distinct([for client in local.clients : client.client_id])) == length(local.clients) &&
-        length(distinct([for client in local.clients : client.id])) == length(local.clients)
+        length(distinct([for client in local.identities : client.client_id])) == length(local.identities) &&
+        length(distinct([for client in local.identities : client.id])) == length(local.identities)
       )
       error_message = "Every service role requires a distinct Access token and client ID."
     }
@@ -158,8 +185,9 @@ resource "cloudflare_zero_trust_access_application" "site" {
 }
 locals {
   reviewer_team = var.enable_verified_promotion && var.release_operator_subject != null ? "operator" : "reader"
-  clients       = { for role in keys(local.clients_enabled) : role => cloudflare_zero_trust_access_service_token.client[role] }
-  credentials = { for role, token in local.clients : role => {
+  identities    = merge(cloudflare_zero_trust_access_service_token.client, { for token in data.cloudflare_zero_trust_access_service_token.verifier : "verifier" => token })
+  clients       = { for role in keys(local.clients_enabled) : role => local.identities[role] }
+  credentials = { for role, token in cloudflare_zero_trust_access_service_token.client : role => {
     LARANJA_CLIENT_ID     = token.client_id
     LARANJA_CLIENT_SECRET = token.client_secret
     LARANJA_ORIGIN        = "https://${var.host}"
@@ -180,7 +208,7 @@ output "credentials" {
 }
 output "verifier_credentials" {
   sensitive = true
-  value     = var.enable_verified_promotion ? local.credentials["verifier"] : null
+  value     = var.enable_verified_promotion && var.external_verifier == null ? local.credentials["verifier"] : null
 }
 output "controller_credentials" {
   sensitive = true
@@ -220,5 +248,5 @@ resource "cloudflare_r2_bucket_lifecycle" "tickets" {
   }]
 }
 output "token_expiry" {
-  value = { for role, token in cloudflare_zero_trust_access_service_token.client : role => token.expires_at }
+  value = { for role, token in local.identities : role => token.expires_at }
 }
