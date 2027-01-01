@@ -16,7 +16,7 @@ Before pinning a pair, authenticate the trusted builder and its original build r
 
 Before computing SHA-256, prefix each input, job outcome or history record with its respective UTF-8 domain `laranja/integrated/inputs/v1`, `laranja/integrated/check/v1` or `laranja/integrated/history/v1`, followed by a NUL byte. Inputs and history use compact schema-encoded JSON. A job outcome uses the job, input digest and result separated by NUL bytes.
 
-Obtain the digest of the complete verified review set from the independent review authority for that same subject. This presumes all applicable review requirements have been met, including distinct eligible reviewers and any required independent human. A declaration, a proposed review tier or a digest alone cannot establish that fact. The test substitutes trusted operator records for provider authentication and review collection.
+Obtain the digest of the complete verified review set from the independent review authority for that same subject. This presumes all applicable review requirements have been met, including distinct eligible reviewers and any required independent approver. A declaration, a proposed review tier or a digest alone cannot establish that fact. The test substitutes trusted operator records for provider authentication and review collection.
 
 The advisory stamp includes the pin, required checks and verified review digest. It requires the standard Worker and Linux CLI pair. The check locks the local build index, reloads the manifest, verifies both files by digest and checks the CLI architecture before rechecking the operator pin. Keep those bytes immutable outside the workload. The separately built coordinator is outside this rehearsal.
 

@@ -460,6 +460,14 @@ const opus = Schema.decodeSync(ReviewDispatch)({
   role: { ...receipt.role, model: "claude-opus-5-6" },
   provenance: hash("third"),
 });
+const agent = Schema.decodeSync(ReviewDispatch)({
+  ...receipt,
+  principal: "service:four.access",
+  identity: hash("four"),
+  dispatchId: dispatchId("four"),
+  provenance: hash("fourth"),
+});
+const other = { ...agent, role: opus.role };
 const attempt = (
   dispatch: Dispatch,
   submission: typeof ReviewSubmission.Encoded = approved,
@@ -467,6 +475,7 @@ const attempt = (
 const checked = {
   subject,
   authors,
+  approver: human.dispatchId,
   attempts: [
     attempt(ticket),
     attempt(opus),
@@ -481,7 +490,60 @@ const verify = (
 const save = (db: DatabaseSync, proof: ReturnType<typeof attempt>) =>
   submitReview(db, verified, proof.dispatch, bytes(textOf(proof.submission)));
 
-test("critical evidence requires three independent current reviews, including a human, after restart", () =>
+// Every attempt here is recorded, so only the evidence check can refuse.
+test.each([
+  ["a person approving", [ticket, opus, human], human, true],
+  ["an agent approving", [ticket, opus, agent], agent, true],
+  ["an agent on the other model approving", [ticket, opus, other], other, true],
+  ["either agent on one model approving", [ticket, opus, agent], ticket, true],
+  ["an approver filling a review slot", [ticket, opus, agent], opus, false],
+  ["one model reviewing twice", [ticket, agent, human], human, false],
+  ["a person filling a review slot", [ticket, opus, human], opus, false],
+  ["an approver outside the record", [ticket, opus, agent], human, false],
+] as const)("critical evidence with %s", (_, reviewers, approver, valid) =>
+  Effect.gen(function* () {
+    const db = yield* open(yield* database);
+    const [one, two, three] = reviewers;
+    const proofs = [attempt(one), attempt(two), attempt(three)] as const;
+    for (const proof of proofs) expect(yield* save(db, proof)).toBe("recorded");
+    const result = yield* verify(db, () => ({
+      ...checked,
+      approver: approver.dispatchId,
+      attempts: proofs,
+    })).pipe(Effect.option);
+    expect(Option.getOrUndefined(result)?.approver).toBe(
+      valid ? approver.dispatchId : undefined,
+    );
+  }).pipe(Effect.scoped, Effect.runPromise),
+);
+
+test.each([
+  ["a reviewer's identity", { identity: opus.identity }],
+  ["a reviewer's login", { principal: opus.principal }],
+  ["a reviewer's provenance", { provenance: opus.provenance }],
+  ["a reviewer's dispatch", { dispatchId: opus.dispatchId }],
+  [
+    "an author's identity",
+    { identity: ReviewDispatch.fields.identity.make(hash("writer")) },
+  ],
+] as const)("an approving agent cannot reuse %s", (_, reused) =>
+  Effect.gen(function* () {
+    const db = yield* open(yield* database);
+    const third = { ...agent, ...reused };
+    const proofs = [attempt(ticket), attempt(opus), attempt(third)] as const;
+    expect(yield* save(db, proofs[0])).toBe("recorded");
+    expect(yield* save(db, proofs[1])).toBe("recorded");
+    expect(yield* save(db, proofs[2])).toBe("refused");
+    const refused = verify(db, () => ({
+      ...checked,
+      approver: third.dispatchId,
+      attempts: proofs,
+    }));
+    expect((yield* refused.pipe(Effect.flip)).phase).toBe("verify");
+  }).pipe(Effect.scoped, Effect.runPromise),
+);
+
+test("critical evidence requires three independent current reviews after restart", () =>
   Effect.gen(function* () {
     const path = yield* database;
     yield* Effect.gen(function* () {
@@ -496,6 +558,7 @@ test("critical evidence requires three independent current reviews, including a 
     expect(yield* verify(db)).toEqual({
       subject: ticket.subject,
       preset: "critical",
+      approver: human.dispatchId,
       dispatches: [ticket.dispatchId, opus.dispatchId, human.dispatchId],
     });
     const [one, two, three] = checked.attempts;
@@ -578,6 +641,30 @@ test("critical evidence requires three independent current reviews, including a 
     ).toBe("refused");
     expect((yield* verify(db).pipe(Effect.flip)).phase).toBe("verify");
   }).pipe(Effect.scoped, Effect.runPromise));
+
+// All three attempts were recorded, so the evidence check must refuse them.
+test.each([
+  ["objects", "changes-requested", authors],
+  ["is inconclusive", "inconclusive", authors],
+  ["turns out to be an author", "approved", [...authors, agent.identity]],
+] as const)("no critical evidence when the approver %s", (_, verdict, known) =>
+  Effect.gen(function* () {
+    const db = yield* open(yield* database);
+    const proofs = [
+      attempt(ticket),
+      attempt(opus),
+      attempt(agent, { ...approved, verdict }),
+    ] as const;
+    for (const proof of proofs) expect(yield* save(db, proof)).toBe("recorded");
+    const refused = verify(db, () => ({
+      ...checked,
+      authors: known,
+      approver: agent.dispatchId,
+      attempts: proofs,
+    }));
+    expect((yield* refused.pipe(Effect.flip)).phase).toBe("verify");
+  }).pipe(Effect.scoped, Effect.runPromise),
+);
 
 test("an intact journal of three submissions cannot substitute a repeated model, blocker or inconclusive verdict", () =>
   Effect.gen(function* () {
