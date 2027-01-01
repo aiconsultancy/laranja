@@ -202,8 +202,8 @@ test("a proposal amendment invalidates prior evidence and selection without chan
         firstProposal,
         { ...replacement, adoption },
       ]);
-      const stored = Schema.encodeSync(Change)(amended);
-      expect(Schema.decodeSync(Change)(stored)).toEqual(amended);
+      const stored = yield* Schema.encodeEffect(Change)(amended);
+      expect(yield* Schema.decodeEffect(Change)(stored)).toEqual(amended);
       const [original, adopted] = stored.proposals;
       for (const broken of [
         {
