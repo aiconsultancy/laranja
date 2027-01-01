@@ -109,9 +109,9 @@ An agent could discover settings with `config.schema`, read their effective valu
 
 ## How we want to run Laranja itself
 
-Our design for this project favours testing each affected input set once. The planner should explain duplicate work and its cost. Under our proposed adaptive policy, a small change could merge optimistically and run checks on main. A tenant boundary change would require a verified candidate, two independent AI reviews at xhigh and an authorised human.
+Our design for this project favours testing each affected input set once. The planner should explain duplicate work and its cost. Under our proposed adaptive policy, a small change could merge optimistically and run checks on main. A tenant boundary change would require a verified candidate, two independent AI reviews at xhigh and an independent authorised approver, a person or an agent.
 
-A release stamp would require complete passing evidence for the selected main revision, its review history, policy and artefact digests. If main goes red we fix forward while the last healthy release serves traffic. Protected production promotion would require fresh checks and independent human approval. Other installations can choose different rules.
+A release stamp would require complete passing evidence for the selected main revision, its review history, policy and artefact digests. If main goes red we fix forward while the last healthy release serves traffic. Protected production promotion would require fresh checks and independent approval by an authorised person or agent. Other installations can choose different rules.
 
 **Current repository rules.** Every PR here still requires an up-to-date branch, [merge-candidate CI](docs/quality.md#test-the-merge-candidate-once) and the existing review declarations. Optimistic merging is a product proposal only.
 
