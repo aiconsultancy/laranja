@@ -357,6 +357,30 @@ test("an upgraded gateway reads and restores releases it did not record", async 
   expect(await live()).toBe("second");
 });
 
+test("an operator can restore a saved release without losing the one before it", async () => {
+  const original = installation();
+  await original.release("first", 0);
+  await original.release("second", 1);
+  const saved = original.values.get("release") ?? "";
+  await original.release("third", 2);
+  // Follow the recovery guide: change only the generation, two above the last.
+  const { values, history, rollback, live, release } = installation();
+  for (const [key, value] of original.values) values.set(key, value);
+  values.set("release", saved.replace('"generation":2', '"generation":5'));
+  expect(await live()).toBe("second");
+  const offers = async () =>
+    (await history()).releases.map((r) => [Number(r.generation), !!r.rollback]);
+  expect(await offers()).toEqual([
+    [5, false],
+    [4, true],
+    [2, false],
+    [1, true],
+  ]);
+  await release("fourth", 5);
+  expect((await rollback(6, 4)).status).toBe(200);
+  expect(await live()).toBe("first");
+});
+
 test("history offers the same bytes that a rollback restores", async () => {
   const { release, rollback, history, values, live } = installation();
   const first = await release("first", 0);
