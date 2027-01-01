@@ -89,9 +89,9 @@ export const Switch = Schema.Union([
     restored: Generation,
   }),
 ]);
-export const SwitchTime = Schema.Int.check(Schema.isGreaterThan(0)).pipe(
-  Schema.brand("ReleaseSwitchTime"),
-);
+export const SwitchTime = Schema.Int.check(
+  Schema.isBetween({ minimum: 1, maximum: 8_640_000_000_000_000 }),
+).pipe(Schema.brand("ReleaseSwitchTime"));
 // Older gateways saved neither the actor nor, at first, the evidence.
 export const ReleaseRecord = Schema.Struct({
   generation: Generation.check(Schema.isGreaterThan(0)),

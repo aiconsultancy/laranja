@@ -395,11 +395,19 @@ test("a damaged record never blocks the next release or the dashboard", async ()
   const saved = values.get("releases/1") ?? "";
   values.set("releases/1", saved.replace("{", '{"added":true,'));
   expect((await history()).releases).toHaveLength(3);
-  values.set("releases/1", "{}");
-  expect((await history()).releases.map((r) => Number(r.generation))).toEqual([
-    3, 2,
-  ]);
-  expect((await rollback(3, 1)).status).toBe(409);
+  const time = /"switchedAt":[0-9]+/;
+  for (const damaged of [
+    "{}",
+    saved.replace('"generation":1', '"generation":2'),
+    saved.replace(time, '"switchedAt":9000000000000000'),
+  ]) {
+    expect(damaged).not.toBe(saved);
+    values.set("releases/1", damaged);
+    expect((await history()).releases.map((r) => Number(r.generation))).toEqual(
+      [3, 2],
+    );
+    expect((await rollback(3, 1)).status).toBe(409);
+  }
   await release("fourth", 3);
   env.STORE.get = async (key) => {
     if (key.startsWith("releases/")) throw new Error("storage unavailable");

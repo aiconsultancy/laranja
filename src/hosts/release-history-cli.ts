@@ -28,7 +28,7 @@ function renderHistory(history: typeof ReleaseHistory.Type) {
       r.artifactDigest.slice(0, 12),
       ...(r.rollback
         ? [
-            `restore: laranja rollback --generation ${r.rollback.generation} --to ${r.generation}`,
+            `restore: laranja rollback --generation ${r.rollback.generation} --to ${r.rollback.to}`,
           ]
         : []),
     ].join("  "),

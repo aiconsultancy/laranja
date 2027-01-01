@@ -119,6 +119,10 @@ export const readRecord = Effect.fn("history.release")(function* (
   // Ignore fields a later gateway may add. A damaged record is no target, and
   // must not hide the releases around it.
   return yield* Schema.decodeEffect(recordCodec)(body).pipe(
+    Effect.filterOrFail(
+      (record) => record.generation === generation,
+      () => "filed under another generation",
+    ),
     Effect.mapError(() => ReleaseError.make({ reason: "no-rollback-target" })),
   );
 });
