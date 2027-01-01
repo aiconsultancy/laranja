@@ -8,7 +8,7 @@ An open-source deployment platform for humans and agents, from [AICD](https://ai
 
 **Our v1 milestone is to [build Laranja on Laranja](docs/self-release.md).** Install the first release once, then use it to build, preview and ship the next one from this public repository. An independent updater must still be able to recover the installation if sign-in breaks.
 
-Development is under way. There is no installable release yet. See the [architecture and delivery order](docs/architecture.md) for what runs today and the evidence required for v1.
+Development is under way. There is no installable release yet. See the [architecture guide](docs/architecture.md) for what runs today and the evidence required for v1.
 
 ## Create a private preview in the dashboard
 
@@ -18,7 +18,7 @@ The gateway takes a snapshot of `index.html` and optional `styles.css` from the 
 
 You can also [import the same site from the CLI or MCP](docs/automatic-previews.md#import-a-public-site). With preview publishing access, run `laranja import-preview aiconsultancy/laranja --root examples/welcome` or call `import_preview` with the same repository and folder. All three clients share the private link when the files are unchanged. A verifier can [reproduce the proposal and check the served files](docs/automatic-previews.md#check-an-imported-preview) without another import.
 
-To [hand a preview to another reviewer](docs/automatic-previews.md#hand-a-preview-to-another-reviewer), run `laranja handover --json` or call `release_handover` through MCP. Each caller sees the release evidence, blockers and next steps allowed by their own grants. Eligible operators can [promote and roll back from MCP](docs/automatic-previews.md#release-from-mcp).
+To [hand a preview to another reviewer](docs/automatic-previews.md#hand-a-preview-to-another-reviewer), run `laranja handover --json` or call `release_handover` through MCP. Each caller sees the release evidence, blockers and next steps allowed by their own grants. Eligible operators can [promote and roll back from MCP](docs/automatic-previews.md#release-from-mcp). Run `laranja history` to see [who released what, and restore any earlier release](docs/cloud-preview.md#see-past-releases-and-roll-back).
 
 With [hosted Changes](docs/hosted-changes.md) enabled, open a Change in the dashboard, run `laranja change hosted compare CH-12 --json` or call `compare_change`. Approve a revision and hand it to another person or agent for selection. Open **Decision history** to see who chose which revision. From a trusted clone, [publish the selected static site](docs/hosted-changes.md#publish-the-selected-site) and pass its private preview to a verifier. Agents can [resume after a disconnect](docs/hosted-changes.md#resume-change-decisions).
 
@@ -77,7 +77,7 @@ A developer should be able to start a preview in the dashboard, ask an agent to 
 
 ## Choose who builds
 
-**CI is optional.** Choose how each service gets its artefact.
+**CI is optional.** Today a watcher or an import publishes a static site from Git. The design lets you choose how each service gets its artefact.
 
 - **Direct deployment** lets a person or agent supply a local build without Git or a pipeline. The dashboard can show a healthy site alongside “Tests · Not run”.
 - **External CI** lets GitHub Actions, a private runner or another provider deliver an existing build. A passing result requires trusted evidence linking the producer, run and tested inputs to the exact artefact digest.
@@ -122,10 +122,6 @@ A release stamp would require complete passing evidence for the selected main re
 - Promote the tested artefacts after the required checks and approvals.
 - Verify the live application and recover a compatible release with the dashboard and API offline.
 - Repeat from a clean public checkout without any private source or build scripts.
-
-## Release design
-
-The [Alchemy.Domain design](docs/alchemy-domain.md) explains how we plan to enforce release decisions, independent approvals and recovery in v1.
 
 ## Development checks
 

@@ -2,121 +2,69 @@
 
 **Run your private stack as easily as a static site.** A person or an agent describes an outcome, compares working solutions and follows the selected release into production. Each client shows what is running, what changed, what needs attention and what the caller can do next.
 
-This document records the agreed design, the current implementation and the order for closing the gaps. Read it when starting or resuming work. The [delivery order](#delivery-order) is stable across sessions. Use the owning issue for current progress. A new deployment or an experiment alone cannot change these decisions.
+This guide describes what runs today, the rules every change keeps and what to build next. It is a description, not a law. If it makes the product harder to use or stops an authorised agent from finishing its work, propose a change to it.
 
 ## What runs today
 
-The public gateway builds a Worker and a native Bun CLI, archives immutable bytes in R2, provisions a private preview and verifies it through Cloudflare Access. It has **three distinct operations**.
+One Cloudflare Worker, the gateway, serves the public site, private previews and the dashboard. The CLI and MCP use the same gateway. Immutable files, evidence and release records live in one private R2 bucket. Cloudflare Access authenticates every private request.
 
-| Operation | Current authority and evidence | Gap to close |
-| --- | --- | --- |
-| [Static site](automatic-previews.md) | The gateway checks grants, receipts and evidence. A conditional R2 write advances a single release generation. An eligible verifier must be distinct from the promoter. | The release key is installation-wide. The import path derives identity from a GitHub repository and folder. It cannot represent competing solutions to one outcome. |
-| [Gateway](gateway-updates.md) | A protected branch watcher on a Linux host builds in isolation. Terraform provisions a private candidate. An independent operator CLI rechecks the approved plan, archived pair, live deployment and recovery bytes before switching traffic. | An application generation does not describe the serving gateway version. Record the deployment receipt and observed version against the same Change. |
-| [Runner](runner-updates.md) | The host stages a matching CLI. An operator requests it via dashboard, CLI or MCP. A separate supervisor verifies readiness and restores the previous binary on failure. | Link the running binary, offer and recovery report to the platform release while retaining the host’s independent rollback capability. |
+| Part | How it works |
+| --- | --- |
+| [Previews](automatic-previews.md) | A watcher or an import publishes a static site to a private link that expires after 24 hours. |
+| [Changes](hosted-changes.md) | A Change holds a proposal, its candidate solutions, approvals and the selection. Sources are [Cloudflare Artifacts](native-changes.md), a [GitHub App](github-changes.md) or local Git. |
+| [Releases](cloud-preview.md#ship-a-change) | A verifier checks a preview. A different identity promotes it. One conditional R2 write switches production. |
+| [History and rollback](cloud-preview.md#see-past-releases-and-roll-back) | Each release records who switched it, when and on what evidence. A production Admin can restore any earlier verified release. |
+| [Observation](observation.md) and [outcomes](outcome-evidence.md) | A separate verifier measures the live files. A Change can record whether its goal was met. Neither blocks a release or a rollback. |
+| [Gateway](gateway-updates.md) and [runner](runner-updates.md) updates | An operator CLI switches the gateway Worker. A supervisor on the build host switches the runner and restores the old one if it fails. |
 
-The [native Change CLI](native-changes.md) keeps a scoped proposal, alternatives and decisions in an operator-held receipt. It forks a verified Artifacts base, submits commits and exports a selected candidate without GitHub. The [GitHub App adapter](github-changes.md) reads an explicitly connected repository into the same Change contract and processes saved signed pushes. Both CLI paths require serialised local receipts. Hosted release authority remains separate.
+A site is currently one `index.html` and an optional `styles.css`.
 
-The TypeScript gateway runs on a Cloudflare Worker. It uses Effect UI to render production status and preview rows on the server at `/p/`. The page shell, import form and runner panel retain their script-free HTML templates. With preview read and production status, the dashboard, CLI and MCP share one Effect Schema for the static site [release handover](automatic-previews.md#hand-a-preview-to-another-reviewer). Preview-only readers see no production data. The handover adds no writes. The gateway still checks each release command before changing traffic.
+## Rules every change keeps
 
-With an explicit project scope, the [hosted Change coordinator](hosted-changes.md) accepts an operator report from either source adapter. Effect UI, CLI and MCP compare the same pins, approve a revision and let a different principal select it. A trusted publisher can [preview a selected static site](hosted-changes.md#publish-the-selected-site) from a pinned Git checkout. The CLI rereads the selection around publication. A designated verifier can bind a private static preview and its byte check to one exact candidate generation. The three clients expose the ticket only while validation succeeds. One conditional R2 journal serialises each Change independently of the environment release decision. Reports are snapshots. A moved head becomes stale on the next sync. For scoped static releases, the gateway binds the selected pin and its verified receipt to release evidence. It checks the decision again before admitting promotion. A trusted verifier checks integration inputs when the merge SHA differs. Source polling, proposal amendments and atomic coordination across journals and releases remain open.
+### People and agents are equal
 
-The [signed environment rehearsal](../engineering/coordinator/README.md#selected-site-delivery) takes the original gateway proof and bundle through Alchemy.Domain in a local Durable Object. It checks the current selection before each external write and rebuilds D1 history after an observed switch. The [shared production view](../engineering/coordinator/README.md#production-clients) and the signed rollback path use that same coordinator. The gateway verifies HTML and CSS against the coordinator’s acknowledged target without a provider call on settled reads. Pending switches still require provider confirmation. A [nominated recovery operator](../engineering/coordinator/README.md#if-the-rollback-operator-loses-access) can complete the exact reserved rollback if the first operator loses authority before dispatch. The [static origin](../engineering/coordinator/README.md#static-origin) uses a separate R2 bucket with conditional writes and read-back. The local signed test runs it in Workerd with a synthetic observer. Fault injection uses a separate fixture. Production still uses the gateway writer. LAR-4 [starts a new environment](../engineering/coordinator/README.md#start-an-environment) on the coordinator, republishes the site there and then moves the route.
-
-The [paired platform rehearsal](../engineering/coordinator/README.md#worker-and-runner-authority) checks the selected release before the independent updater switches the Worker or the gateway requests the runner CLI. The three clients read redacted paired evidence from that environment. The signed coordinator still relies on an independent operator to admit the exact plan and publish trusted records. Provider mutation and supervisor recovery remain separate. The hosted installation has not switched to this path.
-
-For a Change with a [manual percentage goal](outcome-evidence.md), the dashboard, CLI and MCP share one assessment tied to the production digest and generation. Recording a result or accepting a shortfall adds evidence. Neither operation grants release authority or changes live health.
-
-MCP can also list and import previews, read the handover and inspect and request runner updates. Eligible operators can [promote or roll back static sites](automatic-previews.md#release-from-mcp) through the same release writer as the dashboard and CLI. Hosted comparisons include the decision history, preview check failures and the caller’s effective preview permissions. Agents can [resume decisions](hosted-changes.md#resume-change-decisions) from the Change journal and reload the latest comparison after a gap. The [project operations](../src/hosts/project-operations.ts) declare input and output schemas, tool metadata, CLI commands and grant checks together. The dashboard renders the same service results. Operators can [plan and confirm project preferences](project-config.md), [wait for a Change](watch-events.md) and [check production files independently](observation.md). Observations are short-lived measurements from a separate verifier. They cannot approve a release or prove the intended outcome. Continuous observation, Git-managed settings, deployment-phase notifications and automatic recovery remain open. The public bootstrap is a [launcher](bootstrap.md), with independent installation and recovery still to prove.
-
-## Target architecture
-
-```mermaid
-flowchart TD
-  clients["Effect UI · Bun CLI · MCP"] --> api["Access identity + shared Effect API"]
-  api --> change["Change · proposal · candidates · evidence"]
-  sources["Artifacts · GitHub App · local Git"] --> change
-  change --> build["Optional build or trusted artefact intake"]
-  build --> archive["R2 immutable artefacts and manifests"]
-  archive --> env["Environment Durable Object · Alchemy.Domain"]
-  api --> env
-  env --> pointer["R2 conditional desired revision"]
-  env --> work["Workflows and Queues · scoped execution"]
-  work --> targets["Cloudflare edge · private Kubernetes"]
-  targets --> observe["Independent health observer"]
-  observe --> env
-  env --> index["D1 history and incident views"]
-  index --> api
-```
-
-Arrows show information flow. Storage never grants permission. Only the environment coordinator decides whether a release command can proceed. Introduce durable waits and queued dispatch when the corresponding operation needs them. Keep one owner for each retry and one trigger per service.
-
-### The unit of work is a Change
-
-A stable Change ID survives repository moves, rebases, superseded candidates and rollback. Version the proposal with owner, intent, outcomes, constraints, acceptance examples and evidence plan. A person or agent can draft an amendment. Adoption requires a separate authorised decision and a record of what evidence became stale. The candidate cannot relax its own acceptance criteria.
-
-A candidate records its specification, contributor, base, immutable revision, source roots, build inputs, tests and artefact digests. A single candidate and manual outcome evidence suffice for small changes. Preserve alternatives and the selection reason when there are several. Keep selection, integration, release authorisation and traffic changes separate. A push invalidates approvals tied to the old head. A combined candidate needs its own review. A passing build, healthy serving version and achieved outcome answer different questions.
-
-### One source contract
-
-Use Cloudflare Artifacts for new Cloudflare projects. Fork a verified base into isolated, short-lived candidate workspaces. Revoke access on closure and support Git export. A native Change must work without GitHub. Keep GitHub for public contributions and existing repositories through a GitHub App. Verify signed deliveries, repository and installation ownership, re-read authoritative refs and deduplicate late or repeated events. Use short-lived installation credentials scoped to connected repositories. Never expose those grants to arbitrary URL imports or fall back anonymously on refusal.
-
-Keep local Git available. Store provider identifiers as scoped aliases. Migrate legacy receipts without conflating projects or assigning new authority to old links. [Public static imports](install-previews.md#optional-github-authentication) are a compatibility path. Their optional public-only credential and bounded cache do not constitute an installation connection.
-
-### One contract for people and agents
-
-**Design requirement.** An authorised agent must be able to complete its task unattended under its own identity.
-People and agents in the same role use the same permissions and checks.
-An independent authorised agent can verify another agent’s work.
-Test the full workflow through recovery and cleanup without human approval,
-interactive sign-in or a manual command on the agent’s behalf.
-
-Authenticate through Cloudflare Access first. Resolve the individual human or service principal and any delegation server-side. An organisation owns connections and destinations. A team owns a project grouping services, possibly across repositories. Roles and collaboration grants apply to a project and environment. Bind each target to an allowed account, cluster or namespace. A path filter selects work and confers no rights.
-
-Use one Effect Schema contract for Effect UI, CLI JSON and MCP. Decode identifiers into domain types. Return the Change, proposal version, candidate, target, operation, evidence, observed health with time, blockers and permitted next actions. Recheck permissions on every write. Redact secrets and separate the actor from any delegator. Configuration files and client commands share validation, planning, approval and revision checks. Git-owned settings change through a reviewed patch. Authorise resumable MCP events at delivery too. Reload current state after gaps.
+An authorised agent must be able to complete its task unattended under its own identity. People and agents in the same role use the same permissions and checks. When a task needs independent verification, another authorised agent can do it. Treat a step that needs a human only because the caller is an agent as a defect.
 
 ### One release authority
 
-Each environment has one release writer from its first release. New environments
-[start empty](../engineering/coordinator/README.md#start-an-environment) and the
-coordinator is that writer. There is no migration of release records from the
-earlier gateway. People and agents hold the same roles, and the approver is a
-different identity from the requester and the operator.
+The gateway is the only writer of an environment's release.
 
-1. **Prepare.** Record the target, artefacts, policy, verified inputs, compatibility and plan digest. Use [Alchemy.Domain](alchemy-domain.md) for release decisions inside one Durable Object per organisation, project and environment. An infrastructure adapter may use Alchemy to plan and apply resources. It cannot approve them.
-2. **Reserve and authorise.** Journal the operation ID and exact inputs. An identical retry returns the prior outcome. Reject conflicting reuse, stale generation and competing reservations. When approval is required, bind it to a distinct authorised principal and the exact plan. Recheck both grants, evidence and freshness at execution.
-3. **Execute.** Store immutable manifests in R2. Advance the desired pointer conditionally. Bind dispatch to the operation, generation and digest. After interruption, compare the journal, pointer and provider state before repeating an external action. A queue acknowledgement cannot establish success.
-4. **Observe and recover.** An independent observer verifies the actual version, readiness and authorised route. Lost observation means unknown health. Ignore stale callbacks. Record recovery as a new generation selecting compatible retained bytes. Preserve failing evidence. Rebuild D1 projections from durable records. A stale projection cannot authorise an action.
+- **Two identities.** The verifier of a release and the identity that promotes it must differ. This is the one separation that stops a single mistake or stolen credential from reaching production.
+- **Exact files.** Evidence is stored under its own hash and names the files by digest. Promotion and rollback both check the evidence and the stored bytes.
+- **One atomic switch.** A release is a single conditional write that also records who made it. A request based on an old generation is refused, so nothing is lost when two callers race.
+- **Rollback always available.** Any production Admin can restore an earlier verified release at any time. Never make rollback wait for health checks, a second person or the release that went wrong.
+- **Safe to retry.** After a lost reply, the history shows whether the switch happened. Never repeat an external deployment without checking.
 
-Keep the bootstrap, independent updater, trusted policy and recovery bytes outside the replaceable workload. If sign-in fails while HTTP health is green, an operator must still restore access. Record the exact recovery receipt and reconcile it with the coordinator before ordinary writes resume.
+Keep gateway recovery outside the gateway. `rollback-self` and `reconcile-rollback-self` use the Cloudflare API, so they work when sign-in or the dashboard is broken.
 
-### Delivery and operations
+### One contract for every client
 
-Direct delivery, external CI and Laranja-managed builds are per-service choices. Record skipped tests honestly. Reuse trusted results only for matching source, dependencies, toolchain, recipe, policy and trust scope. Explain duplicate work and its cost. Keep live migration safety, identity, integrity and readiness checks. For Laranja itself, stamp only verified integrated inputs. A merge alone never switches traffic. Keep the existing protected checks until a replacement proves equivalent enforcement. Risk scoring and decision models remain optional.
+Define each operation once in Effect Schema and use it for the dashboard, CLI and MCP. Decode identifiers into [domain types](quality.md#domain-values). Return the caller's permitted next actions. Check permissions again on every write. Keep projects and teams isolated.
 
-For a private stack, route the edge Worker through Workers VPC and an outbound tunnel to a scoped Kubernetes backend. A whole-stack candidate gets an isolated frontend, Worker identity, private API, namespace and seeded data. Reuse unchanged verified bytes while isolating runtime resources. Never bind a preview to production. Verify the exact backend identity, revoke access first on closure and independently prove denial and cleanup. Keep unrelated candidates working.
+### The unit of work is a Change
 
-Surface one incident across clients. Preserve bounded, redacted logs, events, probes and restart evidence. Distinguish suspected cause from observed facts. Hold unhealthy candidates before traffic moves. After cutover, recover automatically only within explicit policy and compatibility limits. Keep the operator’s next decision small and verify the outcome separately.
+A Change keeps its ID across repository moves, rebases and rollback. Keep approval, selection, release and outcome separate. A new push invalidates approval of the old revision. A candidate cannot relax its own acceptance criteria.
 
-## Delivery order
+### Untrusted code stays isolated
 
-These are acceptance boundaries. Each may take several PRs. The issue tracker holds the current handover. Contributors without tracker access can follow the same order and record evidence in their PR.
+Build in an offline container with no deployment credentials. Keep deployment credentials out of the gateway and the candidate. Never connect a preview to production data.
 
-| Order | Work | Evidence required to finish |
-| --- | --- | --- |
-| 1 · LAR-10 | Shared release contract and decision replay | Extract the gateway’s decisions. Exercise the selected Domain model offline. Compare the same histories, including races, grant changes and recovery. |
-| 2 · LAR-11 | Environment coordinator | Prove restart and one effective execution across crashes. Rebuild indexes. Start an empty environment and recover it under real storage and permission constraints. |
-| 3 · LAR-12 | Change identity and source adapters | Run two Artifacts solutions without GitHub. Repeat through a scoped GitHub App. Prove export, revocation, ref changes and stale approval rejection. |
-| 4 · LAR-13 | Effect UI, CLI and MCP parity | Hand a Change between people and agents. Show the same scoped actions, blockers, evidence and history. Exercise denials, settings and event resumption. |
-| 5 · LAR-4 | End-to-end release | From a clean checkout, build once and promote the verified site and Worker bytes. Use the same release contract to ship the platform, including runner receipts. |
-| 6 · LAR-5 | Incidents and independent recovery | Lose observation, fail after cutover and break sign-in. Recover with the dashboard unavailable. Keep evidence and outcome history. |
-| 7 · LAR-6 | Independent install and private stack | Install a pinned release, claim the owner once, ship its successor, restore access and run two isolated private candidates. Retire one and prove the other stays healthy. |
+## Build only what something uses
 
-LAR-2 groups v1. LAR-3 established the earlier model and local tests. It does not certify the hosted path. After v1, LAR-7 groups managed container targets (LAR-8) and portable hosting, advanced scaling and agent workflows (LAR-9). Keep AWS optional.
+Add a mechanism when a real user journey needs it, in the same PR that puts it to use. A library that only its tests import is unfinished work. Before adding a check, a role or a recovery state, name the failure it prevents and who would meet it. If the answer is a state that the design itself creates, change the design.
 
-## Migration and change control
+Laranja is greenfield. Do not build importers, handover steps or compatibility paths for formats nobody uses. Keep the live site recoverable: a new gateway must read the stored release, and the previous gateway must still be able to run.
 
-Laranja is greenfield. Replace a component by starting the new one clean and moving traffic to it once it is verified. Do not build importers, handover protocols or compatibility paths for the earlier gateway’s records. Keep the existing deployment and its storage unchanged, and publish nothing new on it, until the replacement has served live traffic, proven its own rollback and observed another release since. Until then, moving the route back is the recovery path. Before changing dependencies or bindings, prove the pinned builder and independent recovery CLI understand both versions.
+## What to build next
 
-An existing coordinator environment keeps its journal across upgrades. Never rewind its generations.
+1. **Real sites.** Serve whole folders of built output, with images and scripts. Move the dashboard to its own hostname first, so a site's scripts can never act in it.
+2. **Know when production breaks.** Check the live site on a schedule and tell the people and agents who can act.
+3. **Install in one command.** Set up a new installation from a pinned release, then update it the same way.
+4. **Open a Change with an ordinary role.** Today it needs account-level credentials.
+5. **Private stacks.** Give each candidate its own frontend, Worker, private API and data, and remove them together.
 
-For any proposed deviation, identify the affected invariant, user impact, alternatives, migration, recovery and acceptance test. Obtain a maintainer decision and update this document, owning issue and checks together. Record temporary exceptions with an owner and removal condition. Do not infer a permanent decision from a prototype, passing CI or a successful rollout.
+LAR-2 tracks v1. Use the owning issue for current progress.
+
+## Changing direction
+
+Say what changes for users, what it replaces and how to go back. Get a maintainer's decision, record it on the owning issue and update this guide in the same PR. A prototype, a passing test suite or an earlier agent's wording does not settle a design.

@@ -27,7 +27,7 @@ export type Contract = [
   Has<"PreviewKey", typeof Ticket.Type.key>,
   Has<"PreviewExpiry", typeof Ticket.Type.expires>,
 ];
-test("persistent snapshots, racing promotions and one-step rollback", async () => {
+test("persistent snapshots, racing promotions and rollback", async () => {
   const { verified, call, send, values } = fixture();
   const a = await verified("first", 0);
   expect((await call("/")).status).toBe(404);
@@ -857,7 +857,9 @@ test("dashboard binds promotion to checked evidence and protects both writes", a
   expect((await submit(undo, reader)).status).toBe(403);
   expect((await submit(undo)).status).toBe(303);
   expect(await (await call("/")).text()).toBe("live");
-  expect(await page()).not.toContain("Confirm rollback");
+  const restored = await page();
+  expect(restored).not.toContain("Restore the previous release?");
+  expect(restored).toContain("Restore generation 2?");
   const again = await verified("fresh", 3);
   env.ACCESS_POLICY = JSON.stringify({ ...policy, verifiers: [] });
   expect(await page()).not.toContain("Confirm promotion");

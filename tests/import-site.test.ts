@@ -287,7 +287,12 @@ test("MCP hides and refuses import calls without preview publishing rights", asy
     // Only prod holds a separate production Admin grant. None can publish a preview.
     expect(await toolNames(token)).toEqual(
       subject === "prod"
-        ? ["list_previews", "release_handover", "rollback_release"]
+        ? [
+            "list_previews",
+            "release_handover",
+            "release_history",
+            "rollback_release",
+          ]
         : ["list_previews"],
     );
     const denied: unknown = await (

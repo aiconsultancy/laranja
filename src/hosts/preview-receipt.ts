@@ -42,6 +42,12 @@ export const get = (store: Pick<Store, "get">, key: string) =>
   Effect.tryPromise({ try: () => store.get(key), catch: () => error(503) });
 export const read = (obj: { text(): Promise<string> }) =>
   Effect.tryPromise({ try: () => obj.text(), catch: () => error(503) });
+export const create = { onlyIf: { etagDoesNotMatch: "*" } } as const;
+export const put = (
+  store: Pick<Store, "put">,
+  ...args: Parameters<Store["put"]>
+) =>
+  Effect.tryPromise({ try: () => store.put(...args), catch: () => error(503) });
 export const load = Effect.fn("gateway.load")(function* (
   store: Pick<Store, "get">,
   expected: typeof Ticket.Type.artifactDigest,

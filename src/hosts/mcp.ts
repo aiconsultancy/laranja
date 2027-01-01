@@ -11,10 +11,13 @@ import {
 } from "./hosted-change.ts";
 import type { ImportFailure } from "./import-failure.ts";
 import {
+  HistoryCall,
   ReleaseCall,
   dispatchRelease,
+  historyTool,
   releaseTools,
   type ApplicationRelease,
+  type ReleaseHistoryReader,
 } from "./mcp-release.ts";
 import {
   operations,
@@ -22,6 +25,7 @@ import {
   ProjectCall,
   type ProjectSession,
 } from "./project-operations.ts";
+import { ReleaseHistory } from "./release-history.ts";
 import { previewList, type Receipt, type Recent } from "./release.ts";
 import { UpdateId, type RunnerStatus } from "./runner.ts";
 
@@ -64,6 +68,7 @@ const toolCall = Schema.toCodecJson(
   Schema.Union([
     call,
     ...ReleaseCall.members,
+    HistoryCall,
     Schema.Struct({ ...call.fields, name: Schema.Literal("release_handover") }),
     Schema.Struct({ ...call.fields, name: Schema.Literal("runner_status") }),
     Schema.Struct({
@@ -271,6 +276,18 @@ const readHandover = Effect.fn("mcp.releaseHandover")(function* <F>(
     return toolError(-32603, "Release handover unavailable");
   return yield* structured(state.value);
 });
+const dispatchHistory = Effect.fn("mcp.releaseHistory")(function* (
+  op: typeof HistoryCall.Type,
+  history?: ReleaseHistoryReader,
+) {
+  if (!history) return toolError(-32003, "Access denied");
+  const page = yield* Effect.option(history(op.arguments ?? {}));
+  if (page._tag === "None")
+    return toolError(-32603, "Release history unavailable");
+  return yield* structured(
+    yield* Schema.encodeEffect(ReleaseHistory)(page.value),
+  );
+});
 const dispatchChange = Effect.fn("mcp.change")(function* (
   op: typeof changeToolCall.Type,
   change?: ChangeCall,
@@ -383,6 +400,15 @@ const dispatchRunner = Effect.fn("mcp.runner")(function* (
     return toolError(-32603, "Check runner_status before retrying");
   return yield* structured({ runner: row.value });
 });
+const listPreviews = Effect.fn("mcp.listPreviews")(function* <E>(
+  active: Effect.Effect<typeof Recent.Type, E>,
+  endpoint: URL,
+) {
+  const rows = yield* Effect.option(active);
+  if (rows._tag === "None")
+    return toolError(-32603, "Preview records unavailable");
+  return yield* structured(previewList(rows.value, endpoint));
+});
 const dispatch = Effect.fn("mcp.tool")(function* <E, F>(
   params: unknown,
   endpoint: URL,
@@ -394,6 +420,7 @@ const dispatch = Effect.fn("mcp.tool")(function* <E, F>(
     change,
     release,
     project,
+    history,
   }: {
     active: Effect.Effect<typeof Recent.Type, E>;
     runner: Runner | undefined;
@@ -402,6 +429,7 @@ const dispatch = Effect.fn("mcp.tool")(function* <E, F>(
     change: ChangeCall | undefined;
     project: ProjectSession | undefined;
     release: ApplicationRelease | undefined;
+    history: ReleaseHistoryReader | undefined;
   },
 ) {
   if (project && isProjectCall(params))
@@ -425,29 +453,30 @@ const dispatch = Effect.fn("mcp.tool")(function* <E, F>(
     }
     case "release_handover":
       return yield* readHandover(handover);
+    case "release_history":
+      return yield* dispatchHistory(op, history);
     case "import_preview":
       return yield* dispatchImport(op.arguments, endpoint, publish);
     case "runner_status":
     case "request_runner_update":
       return yield* dispatchRunner(runner, op);
-    case "list_previews": {
-      const rows = yield* Effect.option(active);
-      if (rows._tag === "None")
-        return toolError(-32603, "Preview records unavailable");
-      return yield* structured(previewList(rows.value, endpoint));
-    }
+    case "list_previews":
+      return yield* listPreviews(active, endpoint);
   }
 });
+const projectTools = (project: ProjectSession) =>
+  operations.filter((op) => op.allowed(project)).map((op) => op.tool);
 export const mcp = Effect.fn("gateway.mcp")(function* <E, F>(
   request: Request,
   active: Effect.Effect<typeof Recent.Type, E>,
   runner?: Runner,
   publish?: Publisher,
-  ...[handover, change, release, project]: [
+  ...[handover, change, release, project, history]: [
     handover?: Effect.Effect<typeof Handover.Type, F>,
     change?: ChangeCall,
     release?: ApplicationRelease,
     project?: ProjectSession,
+    history?: ReleaseHistoryReader,
   ]
 ) {
   const endpoint = new URL(request.url);
@@ -490,13 +519,10 @@ export const mcp = Effect.fn("gateway.mcp")(function* <E, F>(
           ...(runner ? runnerTools : []),
           ...(publish ? [importTool] : []),
           ...(handover ? [handoverTool] : []),
+          ...(history ? [historyTool] : []),
           ...(change ? changeTools : []),
           ...(release ? releaseTools(release) : []),
-          ...(project
-            ? operations
-                .filter((op) => op.allowed(project))
-                .map((op) => op.tool)
-            : []),
+          ...(project ? projectTools(project) : []),
         ],
       });
     case "tools/call":
@@ -511,6 +537,7 @@ export const mcp = Effect.fn("gateway.mcp")(function* <E, F>(
           change,
           release,
           project,
+          history,
         })),
       });
     default:

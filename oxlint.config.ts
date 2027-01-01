@@ -359,6 +359,7 @@ export default {
         "src/hosts/github-app-http.ts",
         "tests/cloud.test.ts",
         "tests/outcome-client-fixture.ts",
+        "tests/release-history.test.ts",
         "tests/gateway-lockout-fixture.ts",
         "tests/selected-preview.test.ts",
         "tests/selected-preview-refusals.test.ts",

@@ -65,7 +65,9 @@ export const authorize = verifier({
 const worker = gateway(authorize);
 function fixture(releaseClock?: () => Date) {
   const values = new Map<string, string>();
+  // R2 keeps both with the object version, in the same write as its body.
   let releaseUploaded: Date | undefined;
+  const metadata = new Map<string, Record<string, string>>();
   const STORE: Store = {
     async head(key) {
       const v = values.get(key);
@@ -81,11 +83,12 @@ function fixture(releaseClock?: () => Date) {
         ...(key === "release" && releaseUploaded
           ? { uploaded: releaseUploaded }
           : {}),
+        customMetadata: metadata.get(key) ?? {},
         text: async () => value,
         arrayBuffer: async () => buffer,
       };
     },
-    async put(key, value, { onlyIf }) {
+    async put(key, value, { onlyIf, customMetadata }) {
       const old = values.get(key);
       if (
         old === undefined
@@ -94,6 +97,7 @@ function fixture(releaseClock?: () => Date) {
       )
         return null;
       values.set(key, value);
+      metadata.set(key, customMetadata ?? {});
       if (key === "release") releaseUploaded = releaseClock?.();
       return {};
     },

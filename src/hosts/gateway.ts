@@ -1,19 +1,16 @@
 import { Buffer } from "node:buffer";
 import { randomBytes } from "node:crypto";
 
-import { Schema, Clock, DateTime, Effect, Layer } from "effect";
+import { Schema, Clock, DateTime, Effect } from "effect";
 
 import {
   EvidenceId,
   Key,
   Receipt,
   type Registration,
-  ReleaseChecks,
   ReleaseCommand,
   type ReleaseError,
-  State,
   Ticket,
-  decideRelease,
   requireCurrentGeneration,
   sameReceipt,
 } from "../release/index.ts";
@@ -59,10 +56,12 @@ import {
 } from "./import-site.ts";
 import { mcp } from "./mcp.ts";
 import {
+  create,
   error,
   get,
   headers,
   load,
+  put,
   read,
   readTicket,
   recent,
@@ -86,9 +85,13 @@ import {
   evidencePath,
   isReleaseError,
   readEvidence,
-  releaseFailure,
-  sameSelection,
 } from "./release-evidence.ts";
+import {
+  historyQuery,
+  type HistoryQuery,
+  readHistory,
+} from "./release-history.ts";
+import { switchRelease } from "./release-switch.ts";
 import {
   type Submission,
   submissionDigest,
@@ -123,9 +126,6 @@ const json = (value: unknown) =>
       "Cross-Origin-Resource-Policy": "same-origin",
     },
   });
-const create = { onlyIf: { etagDoesNotMatch: "*" } } as const;
-const put = (store: Store, ...args: Parameters<Store["put"]>) =>
-  Effect.tryPromise({ try: () => store.put(...args), catch: () => error(503) });
 // Reserve the random URL before publishing. A retry can finish an interrupted write.
 const reserve = Effect.fn("gateway.reserve")(function* (
   store: Store,
@@ -305,27 +305,6 @@ const register = Effect.fn("gateway.register")(function* (
   }
   return json({ evidence });
 });
-const releaseChecks = (
-  store: Store,
-  pending:
-    | {
-        readonly id: typeof EvidenceId.Type;
-        readonly proof: Effect.Success<ReturnType<typeof readEvidence>>;
-      }
-    | undefined,
-) =>
-  Layer.succeed(ReleaseChecks, {
-    evidence: (id) =>
-      pending?.id === id
-        ? Effect.succeed(pending.proof)
-        : readEvidence(store, id),
-    validateReceipt: (receipt) => validateReceipt(store, receipt),
-    verifyArtifact: (digest) =>
-      load(store, digest).pipe(
-        Effect.map((bundle) => bundle !== undefined),
-        Effect.mapError(releaseFailure),
-      ),
-  });
 const run = Effect.fn("gateway.run")(
   function* (store: Store, cmd: typeof WireCommand.Type, actor: Actor) {
     if (!actor.allowed(cmd.action)) return error(403);
@@ -335,37 +314,14 @@ const run = Effect.fn("gateway.run")(
       const ticket = yield* stage(store, cmd);
       return ticket instanceof Response ? ticket : json(ticket);
     }
-    const { state, etag } = yield* readPilotRelease(store);
+    const current = yield* readPilotRelease(store);
+    const { state } = current;
     if (cmd.action === "status") return json(state);
     yield* requireCurrentGeneration(state, cmd.generation);
     if (cmd.action === "register") {
       return yield* register(store, cmd, actor);
     }
-    const pending =
-      cmd.action === "promote"
-        ? { id: cmd.evidence, proof: yield* readEvidence(store, cmd.evidence) }
-        : undefined;
-    const next = yield* decideRelease(state, cmd, actor).pipe(
-      Effect.provide(releaseChecks(store, pending)),
-    );
-    const body = yield* Schema.encodeEffect(Schema.fromJsonString(State))(next);
-    // The final journal read admits forward traffic only after receipt and
-    // bundle validation. Rollback restores a previously authorised release.
-    if (pending) {
-      const current = yield* releaseSelection(
-        store,
-        actor,
-        pending.proof.receipt,
-      );
-      if (!sameSelection(current, pending.proof.selection)) return error(412);
-    }
-    const result = yield* put(
-      store,
-      "release",
-      body,
-      etag === undefined ? create : { onlyIf: { etagMatches: etag } },
-    );
-    return result ? next : error(409);
+    return yield* switchRelease(store, current, cmd, actor);
   },
   Effect.mapError((cause) =>
     isReleaseError(cause) ? error(releaseStatus[cause.reason]) : cause,
@@ -451,6 +407,13 @@ const readHandover = Effect.fn("gateway.handover")(function* (
   };
   return result;
 });
+const readReleases = Effect.fn("gateway.releases")(
+  function* (store: Store, actor: Actor, query: typeof HistoryQuery.Type) {
+    const { state, release } = yield* readPilotRelease(store);
+    return yield* readHistory(store, actor, state, release, query);
+  },
+  Effect.mapError(() => error(503)),
+);
 const runChange = (
   store: Store,
   actor: Actor,
@@ -690,6 +653,9 @@ export function gatewayHandler(
         : undefined,
       { allowed: actor.allowed, run: (cmd) => run(env.STORE, cmd, actor) },
       actor.changeScope ? session(env, request, actor) : undefined,
+      canReadReleaseView(actor)
+        ? (query) => readReleases(env.STORE, actor, query)
+        : undefined,
     );
   const commandRequest = Effect.fn("gateway.command")(function* (
     request: Request,
@@ -722,14 +688,23 @@ export function gatewayHandler(
       version: metadata.value.id,
     } satisfies typeof GatewayVersionReply.Type);
   });
-  const handoverRequest = Effect.fn("gateway.handoverRequest")(function* (
+  const releaseView = Effect.fn("gateway.releaseView")(function* (
     request: Request,
     env: Bindings,
+    path: string,
   ) {
     const actor = yield* authorize(env.ACCESS_POLICY, request);
-    if (!canReadReleaseView(actor)) return error(403);
+    // History describes production alone, so it needs no preview grant.
+    const history = path === "/p/history";
+    if (!(history ? actor.allowed("status") : canReadReleaseView(actor)))
+      return error(403);
     if (request.method !== "GET") return getMethodError();
-    return json(yield* readHandover(env.STORE, actor, new URL(request.url)));
+    const url = new URL(request.url);
+    return json(
+      history
+        ? yield* readReleases(env.STORE, actor, yield* historyQuery(url))
+        : yield* readHandover(env.STORE, actor, url),
+    );
   });
   const changes = Effect.fn("gateway.changes")(function* (
     request: Request,
@@ -759,9 +734,17 @@ export function gatewayHandler(
     actor: Actor,
   ) {
     const canImport = canPublish(actor);
-    const data = canReadReleaseView(actor)
-      ? yield* readHandover(env.STORE, actor, new URL(request.url))
+    const showRelease = canReadReleaseView(actor);
+    const url = new URL(request.url);
+    const query = yield* historyQuery(url);
+    const data = showRelease
+      ? yield* readHandover(env.STORE, actor, url)
       : yield* active(env.STORE);
+    const history = showRelease
+      ? yield* readReleases(env.STORE, actor, query).pipe(
+          Effect.orElseSucceed(() => null),
+        )
+      : undefined;
     const entries = dashboardEntries(data);
     const runner = actor.operator
       ? yield* runnerControl(env.STORE, actor).pipe(
@@ -770,6 +753,7 @@ export function gatewayHandler(
       : undefined;
     return yield* dashboard(data, runner, yield* DateTime.now, {
       canImport,
+      history,
       changes: Boolean(actor.changeScope),
       showOutcome: Boolean(actor.changeScope) && canReadReleaseView(actor),
       check: yield* displayCheck(env, request, actor),
@@ -829,7 +813,8 @@ export function gatewayHandler(
     const path = new URL(request.url).pathname;
     if (path === "/p/change" || path === "/p/changes")
       return yield* changes(request, env, path === "/p/changes");
-    if (path === "/p/handover") return yield* handoverRequest(request, env);
+    if (path === "/p/handover" || path === "/p/history")
+      return yield* releaseView(request, env, path);
     if (path === "/p/gateway-version")
       return yield* versionRequest(request, env);
     if (
