@@ -15,7 +15,6 @@ import {
   checkSwitch,
   gatewayUploadBindings,
   observedSwitch,
-  preservesGatewayBindings,
   preservesImportBinding,
   selfUpdate,
   Version,
@@ -294,58 +293,3 @@ test("bad arguments are distinct from rejected plans and unknown traffic state",
       ).toBe("arguments");
     }),
   ));
-
-test("the updater inherits and compares the complete external coordinator binding set", () => {
-  const namespace = {
-    name: "ENVIRONMENTS",
-    type: "durable_object_namespace",
-    class_name: "TrustedHost",
-    script_name: "coordinator",
-    namespace_id: "d".repeat(32),
-  };
-  const scope = {
-    name: "ENVIRONMENT_SCOPE",
-    type: "plain_text",
-    text: "studio/welcome/production",
-  };
-  const decode = (extra: readonly unknown[]) =>
-    Schema.decodeUnknownSync(GatewayBundle)({
-      ...legacyBundle,
-      bindings: [...legacyBundle.bindings, ...extra],
-    });
-  const coordinated = decode([namespace, scope]);
-  expect(gatewayUploadBindings(coordinated)).toEqual<readonly unknown[]>([
-    ...["STORE", "ACCESS_POLICY", "ENVIRONMENTS", "ENVIRONMENT_SCOPE"].map(
-      (name) => ({ name, type: "inherit", version_id: before }),
-    ),
-    versionBinding,
-  ]);
-  expect(
-    preservesGatewayBindings(coordinated, decode([scope, namespace])),
-  ).toBe(true);
-  for (const changed of [
-    [],
-    [namespace, { ...scope, text: "studio/other/production" }],
-    [{ ...namespace, script_name: "other" }, scope],
-    [{ ...namespace, namespace_id: "e".repeat(32) }, scope],
-    [{ ...namespace, environment: "other" }, scope],
-  ]) {
-    expect(preservesGatewayBindings(coordinated, decode(changed))).toBe(false);
-  }
-  for (const bad of [
-    [namespace],
-    [scope],
-    [namespace, scope, scope],
-    [namespace, scope, { ...scope, name: "ENVIRONMENT_EPOCH", text: "1" }],
-    [namespace, { ...scope, text: "studio/welcome/staging" }],
-    [{ ...namespace, class_name: "WrongClass" }, scope],
-    [{ ...namespace, type: "plain_text" }, scope],
-  ]) {
-    expect(
-      Schema.is(GatewayBundle)({
-        ...legacyBundle,
-        bindings: [...legacyBundle.bindings, ...bad],
-      }),
-    ).toBe(false);
-  }
-});

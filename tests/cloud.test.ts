@@ -40,7 +40,6 @@ import {
   provider,
   verifySelf,
 } from "../src/hosts/cloud.ts";
-import { recoveryReader } from "../src/hosts/environment-contract.ts";
 import { Version } from "../src/hosts/gateway-version.ts";
 import { localGit } from "../src/hosts/git.ts";
 import { GithubRepository } from "../src/hosts/github-site.ts";
@@ -55,10 +54,7 @@ import {
   comparePreview,
   comparisonJson,
 } from "../src/hosts/preview.ts";
-import {
-  heldEnvironmentCommand,
-  projectCommand,
-} from "../src/hosts/project-cli.ts";
+import { projectCommand } from "../src/hosts/project-cli.ts";
 import { publish } from "../src/hosts/publish.ts";
 import {
   EvidenceId,
@@ -69,12 +65,7 @@ import {
   previewList,
 } from "../src/hosts/release.ts";
 import { SelfManifest } from "../src/hosts/self-build.ts";
-import {
-  approval,
-  gatewayPreflight,
-  GatewayBundle,
-  selfUpdate,
-} from "../src/hosts/self-update.ts";
+import { selfUpdate } from "../src/hosts/self-update.ts";
 import {
   BuildReceipt,
   Hosted,
@@ -82,12 +73,6 @@ import {
   WorkerName,
 } from "../src/preview-plan/index.ts";
 import { Generation } from "../src/release/index.ts";
-import {
-  approval as environmentApproval,
-  environmentSite,
-  environmentView,
-} from "./environment-client-fixture.ts";
-import { heldGateway, heldWindow } from "./held-gateway-fixture.ts";
 import { candidate, comparison, decision } from "./hosted-client-fixture.ts";
 import {
   fixture,
@@ -326,203 +311,6 @@ test("hosted Change CLI validates comparison replies and sends the exact protect
     expect(output).toHaveLength(4);
   } finally {
     rmSync(directory, { recursive: true });
-  }
-});
-
-test("environment CLI reads the gateway and submits the reviewed action once", async () => {
-  const directory = mkdtempSync(join(tmpdir(), "laranja-environment-"));
-  try {
-    const file = join(directory, "action.json");
-    writeFileSync(file, JSON.stringify(environmentApproval));
-    const { bindings, inputs } = environmentSite();
-    const { STORE, ACCESS_POLICY } = bindings;
-    let target: ReturnType<typeof fixture>["env"] = bindings;
-    let injected: unknown;
-    let expire = false;
-    let requests = 0;
-    const deadline = 100;
-    let now = deadline - 1;
-    const lines: unknown[] = [];
-    const logger = await Effect.runPromise(Console.Console);
-    const endpoint = Object.assign(
-      async (url: unknown, init?: RequestInit) => {
-        const request = new Request(String(url), init);
-        requests++;
-        expect(request.url).toBe(gatewayOrigin + "/p/project");
-        expect(request.headers.get("Cookie")).toBe("CF_Authorization=" + owner);
-        request.headers.set("Cf-Access-Jwt-Assertion", owner);
-        request.headers.set(
-          "Content-Length",
-          String((await request.clone().arrayBuffer()).byteLength),
-        );
-        if (injected) return Response.json(injected);
-        return siteGateway.fetch(request, target);
-      },
-      { preconnect: fetch.preconnect },
-    );
-    const invoke = <E>(
-      command: Effect.Effect<
-        void,
-        E,
-        Effect.Services<ReturnType<typeof projectCommand>>
-      >,
-      origin = gatewayOrigin,
-    ) =>
-      command.pipe(
-        Effect.provideService(Console.Console, captureLog(logger, lines)),
-        Effect.provideService(FetchHttpClient.Fetch, endpoint),
-        Effect.provide(
-          ConfigProvider.layer(
-            ConfigProvider.fromUnknown({
-              LARANJA_ACCESS_JWT: owner,
-              LARANJA_ORIGIN: origin,
-            }),
-          ),
-        ),
-      );
-    const run = (...args: string[]) =>
-      invoke(projectCommand(["environment", ...args, "--json"]));
-    const clock = await Effect.runPromise(Clock.Clock);
-    let broken = false;
-    const held = (...args: string[]) => {
-      let closed = false;
-      return invoke(
-        heldEnvironmentCommand(["environment", ...args, "--json"], {
-          [recoveryReader]: true,
-          window: heldWindow(clock),
-          expected: heldGateway,
-          refuse: () => {
-            closed = true;
-          },
-          read: Effect.sync(() => {
-            if (expire) now = deadline;
-            return injected;
-          }),
-          current: () => {
-            if (broken) throw new Error("private-token");
-            return !closed && now < deadline;
-          },
-          write: (line) => {
-            lines.push(line);
-          },
-        }),
-        Origin.make("https://unrelated.example.org"),
-      );
-    };
-    await Effect.runPromise(run("get"));
-    await Effect.runPromise(run("act", file));
-    const replay = await run("act", file).pipe(Effect.flip, Effect.runPromise);
-    expect(replay.phase).toBe("conflict");
-    target = { STORE, ACCESS_POLICY };
-    const disabled = await run("get").pipe(Effect.flip, Effect.runPromise);
-    expect(disabled.phase).toBe("access");
-    injected = heldGateway;
-    expect((await run("get").pipe(Effect.flip, Effect.runPromise)).phase).toBe(
-      "release",
-    );
-    const ordinaryRequests = requests;
-    broken = true;
-    expect((await held("get").pipe(Effect.flip, Effect.runPromise)).phase).toBe(
-      "conflict",
-    );
-    broken = false;
-    await Effect.runPromise(held("get"));
-    for (const invalid of [
-      environmentView,
-      { ...heldGateway, operator: "private-token" },
-    ]) {
-      injected = invalid;
-      expect(
-        (await held("get").pipe(Effect.flip, Effect.runPromise)).phase,
-      ).toBe("release");
-    }
-    expect(
-      (await held("act", file).pipe(Effect.flip, Effect.runPromise)).phase,
-    ).toBe("arguments");
-    for (const patch of [
-      { scope: "studio/other/production" },
-      { incidentEvidence: heldGateway.evidence },
-      { current: heldGateway.planId },
-      { operation: "another" },
-      { generation: 2 },
-      { recordedAt: heldGateway.recordedAt + 1 },
-      {
-        gateway: {
-          ...heldGateway.gateway,
-          restored: {
-            ...heldGateway.gateway.restored,
-            deployment: "59ee3f55-58fe-4ee2-9f1d-1274acb26bf9",
-          },
-        },
-      },
-    ]) {
-      injected = { ...heldGateway, ...patch };
-      expect(
-        (await held("get").pipe(Effect.flip, Effect.runPromise)).phase,
-      ).toBe("conflict");
-    }
-    injected = heldGateway;
-    expire = true;
-    expect((await held("get").pipe(Effect.flip, Effect.runPromise)).phase).toBe(
-      "conflict",
-    );
-    expect(now).toBe(deadline);
-    expect(requests).toBe(ordinaryRequests);
-    expect(inputs).toEqual([{}, environmentApproval, environmentApproval]);
-    expect(lines).toHaveLength(3);
-    const decode = Schema.decodeUnknownSync(
-      Schema.fromJsonString(Schema.Unknown),
-    );
-    expect(decode(lines[2])).toEqual(heldGateway);
-    expect(decode(lines[0])).toEqual(environmentView);
-    expect(decode(lines[1])).toMatchObject({ phase: "approved", actions: [] });
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
-  }
-});
-
-test("the held CLI closes the shared window on changed replies and late failures", async () => {
-  for (const [failure, phase] of [
-    ["changed", "conflict"],
-    ["malformed", "release"],
-    ["grant", "conflict"],
-    ["sink", "output"],
-  ] as const) {
-    let open = true;
-    let reads = 0;
-    const lines: string[] = [];
-    const command = heldEnvironmentCommand(["environment", "get"], {
-      [recoveryReader]: true,
-      window: heldWindow(await Effect.runPromise(Clock.Clock)),
-      expected: heldGateway,
-      refuse() {
-        expect(this.expected).toBe(heldGateway);
-        open = false;
-      },
-      current: () => {
-        if (open && reads && failure === "grant") throw new Error("grant");
-        return open;
-      },
-      read: Effect.sync(() => {
-        if (++reads === 1 && failure === "changed")
-          return { ...heldGateway, incidentEvidence: heldGateway.evidence };
-        if (failure === "malformed") return {};
-        return heldGateway;
-      }),
-      write: (line) => {
-        if (failure === "sink") throw new Error("sink");
-        lines.push(line);
-      },
-    });
-    expect((await command.pipe(Effect.flip, Effect.runPromise)).phase).toBe(
-      phase,
-    );
-    expect(open).toBe(false);
-    expect((await command.pipe(Effect.flip, Effect.runPromise)).phase).toBe(
-      "conflict",
-    );
-    expect(reads).toBe(1);
-    expect(lines).toEqual([]);
   }
 });
 
@@ -2506,159 +2294,67 @@ test("a clean inventory and confirmed Worker and bucket absence clear a partial 
     }),
   ));
 
-const coordinatedBindings = [
-  {
-    name: "ENVIRONMENTS",
-    type: "durable_object_namespace",
-    class_name: "TrustedHost",
-    script_name: "coordinator",
-  },
-  {
-    name: "ENVIRONMENT_SCOPE",
-    type: "plain_text",
-    text: "studio/welcome/production",
-  },
-];
-
-test("coordinated gateway preflight binds approval, origin and scope and isolates Access and provider credentials", () =>
+test("the updater sends only its provider token when Access credentials are also configured", () =>
   Effect.runPromise(
     Effect.gen(function* () {
-      const digest = approval.make(sha("operator-approved plan"));
-      const command = {
-        kind: "gateway",
-        approval: digest,
-        origin: gatewayOrigin,
-        scope: "studio/welcome/production",
-      };
       const worker = "b".repeat(32);
-      const config = {
-        CLOUDFLARE_ACCOUNT_ID: "a".repeat(32),
-        CLOUDFLARE_API_TOKEN: "fixture",
-        LARANJA_WORKER_ID: worker,
-        LARANJA_ORIGIN: gatewayOrigin,
-      };
-      const raw = {
-        id: previousVersion,
-        usage_model: "standard",
-        main_module: "gateway.mjs",
-        compatibility_date: "2026-01-01",
-        compatibility_flags: ["nodejs_compat"],
-        modules: [],
-        bindings: [
-          { name: "ACCESS_POLICY", type: "secret_text" },
-          { name: "STORE", type: "r2_bucket", bucket_name: "private-store" },
-        ],
-      };
-      const installed = yield* Schema.decodeUnknownEffect(GatewayBundle)({
-        ...raw,
-        bindings: [...raw.bindings, ...coordinatedBindings],
-      });
-      const legacy = yield* Schema.decodeUnknownEffect(GatewayBundle)(raw);
-      const accessRequests: string[] = [];
-      const accessHeaders: (string | null)[][] = [];
-      const providerRequests: string[] = [];
-      let reply: () => Response = () => Response.json(command);
+      const requests: string[] = [];
       const mock = Object.assign(
         async (input: unknown, init?: RequestInit) => {
           const url = new URL(String(input));
           const headers = new Headers(init?.headers);
-          if (url.host === "api.cloudflare.com") {
-            expect(headers.get("authorization")).toBe("Bearer fixture");
-            expect(headers.has("cookie")).toBe(false);
-            expect(headers.has("cf-access-client-id")).toBe(false);
-            expect(headers.has("cf-access-client-secret")).toBe(false);
-            expect(init?.method).toBe("GET");
-            providerRequests.push(url.pathname);
-            const result = url.pathname.endsWith("/deployments")
-              ? {
-                  deployments: [
-                    {
-                      id: servingVersion,
-                      versions: [
-                        { version_id: previousVersion, percentage: 100 },
-                      ],
-                    },
-                  ],
-                }
-              : {
-                  id: worker,
-                  name: "laranja-test",
-                  subdomain: { enabled: false, previews_enabled: false },
-                };
-            return Response.json({ success: true, result });
-          }
-          expect(url.href).toBe(gatewayOrigin + "/p/platform");
-          expect(init?.method).toBe("POST");
-          expect(init?.redirect).toBe("error");
-          accessHeaders.push(
-            ["cookie", "cf-access-client-id", "cf-access-client-secret"].map(
-              (name) => headers.get(name),
-            ),
-          );
-          expect(headers.has("authorization")).toBe(false);
-          expect(headers.get("X-Laranja-Command")).toBe("1");
-          accessRequests.push(await new Response(init?.body).text());
-          return reply();
+          expect(url.host).toBe("api.cloudflare.com");
+          expect(init?.method).toBe("GET");
+          expect(headers.get("authorization")).toBe("Bearer fixture");
+          for (const name of [
+            "cookie",
+            "cf-access-client-id",
+            "cf-access-client-secret",
+          ])
+            expect(headers.has(name)).toBe(false);
+          requests.push(url.pathname);
+          const result = url.pathname.endsWith("/deployments")
+            ? {
+                deployments: [
+                  {
+                    id: servingVersion,
+                    versions: [
+                      { version_id: previousVersion, percentage: 100 },
+                    ],
+                  },
+                ],
+              }
+            : {
+                id: worker,
+                name: "laranja-test",
+                subdomain: { enabled: false, previews_enabled: false },
+              };
+          return Response.json({ success: true, result });
         },
         { preconnect: fetch.preconnect },
       );
-      const session = (extra: Record<string, string>) =>
-        ConfigProvider.layer(
-          ConfigProvider.fromUnknown({ ...config, ...extra }),
-        );
-      const check = gatewayPreflight(installed, digest).pipe(
-        Effect.provideService(FetchHttpClient.Fetch, mock),
-      );
-      yield* gatewayPreflight(legacy, digest).pipe(Effect.provide(session({})));
-      const machine = {
-        LARANJA_CLIENT_ID: "machine.access",
-        LARANJA_CLIENT_SECRET: "fixture",
-      };
-      for (const creds of [{}, { ...machine, LARANJA_ACCESS_JWT: owner }]) {
-        expect(
-          (yield* Effect.flip(check.pipe(Effect.provide(session(creds)))))
-            .phase,
-        ).toBe("update");
-      }
-      expect(accessRequests).toHaveLength(0);
-      const human = session({ LARANJA_ACCESS_JWT: owner });
-      const agent = session(machine);
-      for (const operator of [human, agent])
+      for (const access of [
+        { LARANJA_ACCESS_JWT: owner },
+        {
+          LARANJA_CLIENT_ID: "machine.access",
+          LARANJA_CLIENT_SECRET: "fixture",
+        },
+      ])
         yield* selfUpdate(["status-self"]).pipe(
-          Effect.provide(operator),
+          Effect.provide(
+            ConfigProvider.layer(
+              ConfigProvider.fromUnknown({
+                CLOUDFLARE_ACCOUNT_ID: "a".repeat(32),
+                CLOUDFLARE_API_TOKEN: "fixture",
+                LARANJA_WORKER_ID: worker,
+                LARANJA_ORIGIN: gatewayOrigin,
+                ...access,
+              }),
+            ),
+          ),
           Effect.provideService(FetchHttpClient.Fetch, mock),
         );
-      expect(providerRequests).toHaveLength(4);
-      yield* check.pipe(Effect.provide(human));
-      const verify = check.pipe(Effect.provide(agent));
-      yield* verify;
-      expect(accessHeaders).toEqual([
-        ["CF_Authorization=" + owner, null, null],
-        [null, "machine.access", "fixture"],
-      ]);
-      const rejected = [
-        () => new Response(null, { status: 403 }),
-        () => new Response(null, { status: 409 }),
-        () => Response.json({ ...command, approval: sha("other plan") }),
-        () =>
-          Response.json({
-            ...command,
-            origin: "https://different.example.org",
-          }),
-        () => Response.json({ ...command, scope: "studio/other/production" }),
-        () => Response.json({ kind: "gateway", approval: digest }),
-        () => Response.json({ ...command, unexpected: true }),
-      ];
-      for (const bad of rejected) {
-        reply = bad;
-        expect((yield* Effect.flip(verify)).phase).toBe("update");
-      }
-      const encoded = yield* Schema.encodeEffect(
-        Schema.fromJsonString(Schema.Unknown),
-      )(command);
-      expect(accessRequests).toEqual(
-        Array<string>(rejected.length + 2).fill(encoded),
-      );
+      expect(requests).toHaveLength(4);
     }),
   ));
 
@@ -2733,7 +2429,6 @@ test("offline rollback resolves a lost deployment response once and rejects repl
       },
     ],
     bindings: [
-      ...coordinatedBindings,
       { name: "ACCESS_POLICY", type: "secret_text" },
       { name: "STORE", type: "r2_bucket", bucket_name: bucket },
     ],

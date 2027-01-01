@@ -21,25 +21,13 @@ import {
   settingsStyle,
 } from "./dashboard-settings.ts";
 import { style } from "./dashboard-style.ts";
-import {
-  EnvironmentRead,
-  EnvironmentView,
-  HeldGateway,
-  recoveryRefusal,
-  type EnvironmentSession,
-} from "./environment-contract.ts";
-import {
-  environmentContent,
-  environmentStyle,
-  visitEnvironment,
-} from "./environment-page.ts";
-import { releaseUnread } from "./gateway-input.ts";
 import { GithubRepository } from "./github-site.ts";
 import { Handover } from "./handover.ts";
 import { Comparison } from "./hosted-change.ts";
 import { ObservationView } from "./observation.ts";
 import { type OutcomeRelease, OutcomeView } from "./outcome-record.ts";
 import { previewWarnings, type ProjectConfig } from "./project-config.ts";
+import { ReleaseHistory } from "./release-history.ts";
 import { Recent, Receipt, Command } from "./release.ts";
 import type { RunnerStatus } from "./runner.ts";
 import { WatchQuery } from "./watch-events.ts";
@@ -66,7 +54,9 @@ function confirmAction(
         h.b(
           promote
             ? "Replace production with this verified build?"
-            : "Restore the previous release? This consumes the rollback target.",
+            : cmd.to === undefined
+              ? "Restore the previous release?"
+              : "Restore generation " + cmd.to + "?",
         ),
         h.dl(
           h.dt("Target artefact · SHA-256"),
@@ -167,6 +157,97 @@ function productionPanel(
       ),
     );
 }
+const utc = (time: number) =>
+  DateTime.make(time).pipe(
+    Option.map(DateTime.formatIso),
+    Option.getOrElse(() => ""),
+  );
+function switchSummary({
+  switched,
+}: (typeof ReleaseHistory.Type.releases)[number]) {
+  if (!switched) return "Not recorded";
+  return switched.action === "promote"
+    ? "Promoted by " + switched.by
+    : "Rolled back to generation " + switched.restored + " by " + switched.by;
+}
+function historyRow(
+  h: Tags,
+  r: (typeof ReleaseHistory.Type.releases)[number],
+  live: boolean,
+) {
+  const time = r.switchedAt === null ? "" : utc(r.switchedAt);
+  return h.article(
+    h.div
+      .class("row")
+      .children(
+        h.div(
+          h.b("Generation " + r.generation),
+          live ? h.small("live") : null,
+          h.p(h.bdi(switchSummary(r))),
+        ),
+        h.div(
+          h.span("Change"),
+          h.bdi(
+            r.change?.changeId ??
+              (r.evidence ? "Evidence unavailable" : "Not recorded"),
+          ),
+        ),
+        h.div(
+          h.span("Released · UTC"),
+          time
+            ? h.time
+                .attr("datetime", time)
+                .children(time.slice(0, 16).replace("T", " "))
+            : "Not recorded",
+        ),
+      ),
+    h.details
+      .class("receipt")
+      .children(
+        h.summary("Release details"),
+        h.dl(
+          h.dt("Artefact · SHA-256"),
+          h.dd(r.artifactDigest),
+          r.change
+            ? [
+                h.dt("Preview revision"),
+                h.dd(r.change.head),
+                h.dt("Verified by"),
+                h.dd(r.change.verifier),
+              ]
+            : null,
+          r.evidence ? [h.dt("Evidence"), h.dd(r.evidence)] : null,
+        ),
+      ),
+    r.rollback ? confirmAction(h, r.rollback, r.artifactDigest) : null,
+  );
+}
+function historyPanel(h: Tags, history: typeof ReleaseHistory.Type | null) {
+  const message = !history
+    ? "Release history is unavailable. Refresh to check again."
+    : history.generation
+      ? "No releases were recorded in this range."
+      : "Releases will appear here after the first promotion.";
+  return h.div
+    .class("list history")
+    .children(
+      h.aside(h.h2("Release history"), h.span("Newest first")),
+      history?.releases.length
+        ? history.releases.map((r) =>
+            historyRow(h, r, r.generation === history.generation),
+          )
+        : h.p.class("empty").children(message),
+      history && history.next !== null
+        ? h.p
+            .class("empty")
+            .children(
+              h.a
+                .attr("href", "/p/?before=" + history.next)
+                .children("Older releases"),
+            )
+        : null,
+    );
+}
 const guidance = {
   "already-current": "In production",
   "evidence-missing": "Awaiting evidence",
@@ -262,7 +343,7 @@ function previewRow(
   const label = review?.nextActions.includes("review-outcome")
     ? "Review outcome"
     : "Open preview";
-  const expiry = expiryIso(r);
+  const expiry = utc(r.expires);
   return h.article(
     h.div.class("row").children(
       h.div(
@@ -315,10 +396,10 @@ const Props = Schema.Union([
     sources: Source.pipe(Schema.NullOr, Schema.Array),
     canImport: Schema.Boolean,
     check: Schema.optionalKey(ObservationView),
+    history: ReleaseHistory.pipe(Schema.NullOr, Schema.optionalKey),
   }),
   SettingsProps,
   Schema.Struct({ outcome: OutcomeView }),
-  Schema.Struct({ environment: EnvironmentRead }),
   Schema.Struct({
     view: Comparison,
     context: Schema.optionalKey(ReviewContext),
@@ -335,8 +416,6 @@ const Status = Html.component({
   init: () => null,
   update: ($) => $.model,
   view: (h) => {
-    if ("environment" in h.props)
-      return environmentContent(h, h.props.environment);
     if ("config" in h.props) return settingsContent(h, h.props);
     if ("outcome" in h.props) return outcomeContent(h, h.props.outcome);
     if ("view" in h.props)
@@ -362,6 +441,7 @@ const Status = Html.component({
                     : "No active previews. Push to a watched branch, then refresh this page.",
                 ),
         ),
+      h.props.history === undefined ? null : historyPanel(h, h.props.history),
     );
   },
 });
@@ -382,12 +462,6 @@ function snapshotForm(
  <input type="hidden" name="repository" value="${escapeHtml(repository)}">
  <input type="hidden" name="root" value="${escapeHtml(root)}">
  <button class="secondary">${label}</button></form>`;
-}
-function expiryIso(r: typeof Receipt.Type) {
-  return DateTime.make(r.expires).pipe(
-    Option.map(DateTime.formatIso),
-    Option.getOrElse(() => ""),
-  );
 }
 function runnerPanel(r: typeof RunnerStatus.Type, time?: DateTime.Utc) {
   if (!r)
@@ -450,10 +524,10 @@ function page(
   );
 }
 type Imports = {
+  readonly history?: typeof ReleaseHistory.Type | null | undefined;
   readonly check?: typeof ObservationView.Type | undefined;
   readonly canImport: boolean;
   readonly changes?: boolean;
-  readonly showEnvironment?: boolean;
   readonly showOutcome?: boolean;
   readonly sources: ReadonlyMap<
     typeof Receipt.Type,
@@ -471,14 +545,7 @@ export const dashboard = Effect.fn("dashboard.render")(function* (
   data: typeof Workspace.Type,
   runner?: typeof RunnerStatus.Type,
   time?: DateTime.Utc,
-  {
-    canImport,
-    changes,
-    sources,
-    check,
-    showEnvironment,
-    showOutcome,
-  }: Imports = {
+  { canImport, changes, sources, check, showOutcome, history }: Imports = {
     canImport: false,
     sources: new Map(),
   },
@@ -497,6 +564,7 @@ export const dashboard = Effect.fn("dashboard.render")(function* (
     data,
     sources: origins,
     ...(check ? { check } : {}),
+    ...(history === undefined ? {} : { history }),
     canImport,
   });
   if (failures.length || !html)
@@ -509,7 +577,7 @@ export const dashboard = Effect.fn("dashboard.render")(function* (
     ? `<details class="add"><summary>Connect repository</summary>${connectPanel()}</details>`
     : connectPanel();
   const refresh = '<a href="/p/">Refresh ↻</a>';
-  const links = `<div class="links">${showEnvironment ? '<a href="/p/environment">Production release</a>' : ""}${showOutcome ? `<a href="${outcomePath}">Production outcome</a>` : ""}${refresh}</div>`;
+  const links = `<div class="links">${showOutcome ? `<a href="${outcomePath}">Production outcome</a>` : ""}${refresh}</div>`;
   return page(
     "Change previews",
     `<section${showOutcome ? ' class="outcome-navigation"' : ""}><div><h1>Change previews</h1><p>Open private previews and review the exact revision.</p></div>${links}</section>
@@ -580,66 +648,6 @@ export const outcomePage = Effect.fn("dashboard.outcome")(function* (
         200,
         outcome.canRecord || outcome.canAccept,
         outcomeStyle,
-      );
-});
-
-function environmentError(status: number, session: EnvironmentSession) {
-  if (session.recovery) {
-    session.closeRecovery?.();
-    return page(
-      "Gateway recovery",
-      '<div class="result"><h1>Recovery unconfirmed</h1><p>' +
-        recoveryRefusal +
-        "</p></div>",
-      status,
-    );
-  }
-  const message =
-    status === 403
-      ? "You do not have permission for this action."
-      : status === 409
-        ? "The release action was refused. Review the current generation and plan."
-        : "Refresh and check the release history before taking further action.";
-  return page(
-    "Production release",
-    '<div class="result"><h1>Check production release</h1><p>' +
-      message +
-      '</p><a href="/p/environment">Refresh</a></div>',
-    status,
-  );
-}
-export const environmentPage = Effect.fn("dashboard.environment")(function* (
-  request: Request,
-  session: EnvironmentSession,
-) {
-  const environment = yield* visitEnvironment(request, session).pipe(
-    Effect.catch((response) => Effect.succeed(response)),
-  );
-  if (environment instanceof Response) {
-    if (!session.recovery && environment.status < 400) return environment;
-    const refusal = environmentError(
-      environment.status >= 400 ? environment.status : 503,
-      session,
-    );
-    if (session.recovery) yield* releaseUnread(environment);
-    return refusal;
-  }
-  const view = Schema.decodeOption(
-    session.recovery ? HeldGateway : EnvironmentView,
-    { onExcessProperty: "error" },
-  )(environment);
-  if (Option.isNone(view)) return environmentError(503, session);
-  const { html, failures } = yield* renderWorkspace({
-    environment: view.value,
-  });
-  return failures.length || !html
-    ? environmentError(503, session)
-    : page(
-        session.recovery ? "Gateway recovery" : "Production release",
-        html,
-        200,
-        view.value.actions.length > 0,
-        environmentStyle,
       );
 });
 
@@ -765,7 +773,7 @@ export function importSuccess(
   receipt: typeof Receipt.Type,
   repository: typeof GithubRepository.Type,
 ) {
-  const expiry = expiryIso(receipt);
+  const expiry = utc(receipt.expires);
   return page(
     "Private preview ready",
     `<div class="result"><h1>Your private preview is ready</h1><p>Share the preview link with people who have access to previews on this Laranja site.</p>

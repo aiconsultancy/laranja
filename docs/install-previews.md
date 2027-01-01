@@ -175,23 +175,22 @@ Stop releases before changing identities. Preserve the journal and recovery reco
 
 Use the [shutdown procedure](#disable-verified-promotion) with these changes. The two-token state and deletion checks there apply only to installer-managed tokens.
 
-1. Stop releases, revoke coordinator grants and remove both release roles from the Worker as below. If the verifier is unavailable, proceed with revocation immediately. Check the operator denials and reader access. Record the missing verifier check.
+1. Stop releases and remove both release roles from the Worker as below. If the verifier is unavailable, proceed with revocation immediately. Check the operator denials and reader access. Record the missing verifier check.
 2. An expired or missing verifier can block every apply while promotion is on. Skip the separate observer retirement apply. In stage 1 keep `external_verifier`, disable promotion and set `retain_release_tokens = true`. In that same apply, if observation was enabled, disable it and set `retain_observer_token = true`. If runner updates were enabled, stop the controller, disable updates and set `retain_controller_token = true`. Use retention flags only for installed tokens. Keep the operator and any retained observer and controller in managed state. Refresh the Worker with the resulting preview-only policy. Read back the applied Access application and confirm all detached token UUIDs are absent. Independently verify the policy supplied to the deployed Worker version omits both principals and release grants. Retain the deployment receipt. Stop on any unexpected access.
-3. Clear `external_verifier` when setting `retain_release_tokens = false` in stage 2. Clear any observer and controller retention flags at the same time. Expect deletion of the operator and any explicitly retained observer and controller. Verify those tokens are gone. Confirm retirement of the external token separately with the custodian or authoritative provider records. If the old client is unavailable, require independent confirmation of revocation across Access, the Worker and coordinator before resuming writes. A missing reply proves nothing.
+3. Clear `external_verifier` when setting `retain_release_tokens = false` in stage 2. Clear any observer and controller retention flags at the same time. Expect deletion of the operator and any explicitly retained observer and controller. Verify those tokens are gone. Confirm retirement of the external token separately with the custodian or authoritative provider records. If the old client is unavailable, require independent confirmation of revocation across Access and the Worker before resuming writes. A missing reply proves nothing.
 
 Never remove the setting while promotion is enabled, which would create a managed replacement.
 
-## Give the coordinator an independent observer
+## Retire a coordinator observer
 
-On a site with verified promotion enabled, set `enable_coordinator_observer = true` in the protected installer directory. Review the Terraform plan before applying. Expect one new service token and an in-place addition to the site's Access service policy. Stop if the application audience, existing identities, gateway policy or bucket would change. Leave the option off for preview-only installations.
+Laranja no longer has a release coordinator, so leave `enable_coordinator_observer` off. If an installation already has an observer token, retire it in two reviewed applies, even if verified promotion stays enabled.
 
-Deliver the sensitive `observer_credentials` output directly to the independent observer's secret store. Keep it separate from the runner, verifier and operator. Never print it in CI. The observer can authenticate to Access and has no team grants. In the coordinator's CONTROL rules, set `observer` to `service:<client_id>` and give that principal exactly one future expiry in Unix milliseconds bounded by the token lifetime. Extract just the principal with `terraform -chdir="$site" output -json observer_credentials | jq -er '"service:" + .LARANJA_CLIENT_ID'`. On rotation, update the principal and expiry together. Exclude it from delegations, runner and verifier assignments. Check that release status is denied. [Verify observation separately](../engineering/coordinator/README.md#independent-production-observation) before relying on health. Provisioning a token alone does not establish health or transfer release ownership.
-
-When retiring the observer, follow both steps even if verified promotion stays enabled. Revoke the observer in CONTROL first. Set `enable_coordinator_observer = false` and `retain_observer_token = true` together and apply the reviewed detachment. From the observer host, verify the old identity can no longer reach this application. Check the reader still works. Other applications that accept any account service token could still admit a detached identity. Then clear `retain_observer_token` and apply the deletion. Avoid re-enabling with a retained token, which would restore the same identity.
+1. Set `enable_coordinator_observer = false` and `retain_observer_token = true` together and apply. From the observer host, verify the old identity can no longer reach this application. Check the reader still works. Other applications that accept any account service token could still admit a detached identity.
+2. Clear `retain_observer_token` and apply the deletion. Avoid re-enabling with a retained token, which would restore the same identity.
 
 ## Disable verified promotion
 
-[Retire the observer](#give-the-coordinator-an-independent-observer) first if enabled.
+[Retire the observer](#retire-a-coordinator-observer) first if enabled.
 
 Stop release clients. While Terraform still has both release identities, refresh the live policy without them. Keep the existing protected shell settings, including `set -euo pipefail`.
 

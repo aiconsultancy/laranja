@@ -45,19 +45,6 @@ Omitting `verifiers` disables registration and promotion. The default Terraform 
 
 For [hosted Changes](hosted-changes.md), explicitly bind one project with `changeScope`. All preview readers can compare. Preview Admin can report and approve. A different preview Developer or Admin can select. Keep source authority away from build jobs. This setting also requires a [verified selection for production promotion](hosted-changes.md#promote-the-selected-site). Plan the upgrade first.
 
-## Rehearse a team directory offline
-
-Run `bun test tests/project-directory.test.ts` to exercise the [directory projection](../src/hosts/project-directory.ts) with signed synthetic people and agents. A first import can suggest the team `default`. The suggestion grants no membership. Each registered project belongs to one team. Its services can use several repositories. Several services of one project may share a root. Projects sharing a repository must use disjoint folders across all connections. Resolve aliases to a stable, provider-wide repository ID before registration. Treat that resolved ID as opaque and case-sensitive. A connection or display name cannot establish repository identity.
-
-Only the team filter and search text come from the client. Omitting the filter shows all accessible teams sharing this Access issuer and audience. Projects with separate audiences require their own authenticated view. Grants stay separate by team and environment. Search and counts cover visible owners, projects, services, deployed environments, incident references and operation references.
-
-1. Authenticate the caller and capture the organisation registry and current project policies. Use a new organisation-wide revision for every visibility or binding change, even if an earlier policy returns. Save the caller and full access snapshot in `preparedFor`. Expire it at the earliest session or grant expiry.
-2. For All teams use an organisation session for the listing. Verify that same caller under each captured project policy at each trusted service origin before reading observation or activity. Never use a previous actor or substitute the directory origin.
-3. Bind each reference to the correct organisation, project, service and environment. Filter activity at its source. Take production incident IDs from a fresh observation view with current verifier and participant checks. Never copy raw journal IDs, duplicate them across services or expose production references to previews. Leave preview incidents empty without an authorised preview source.
-4. Recheck the revision and policies after collection while retaining the original expiry. Discard and rebuild the projection on any mismatch. The directory checks the signed session lifetime independently. Invalid or expired snapshots return an empty view. Diagnose them privately at the host.
-
-This offline contract adds no gateway route or release permissions.
-
 ## Use it
 
 Open a preview link in the browser and sign in through Access. For the compiled CLI set `LARANJA_ORIGIN` to the exact trusted HTTPS origin without a path or trailing slash. Check it before supplying credentials. Never source the origin or secrets from candidate code.

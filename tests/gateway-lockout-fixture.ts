@@ -136,17 +136,6 @@ export function gatewayPair(recoveryModule: string, candidateModule: string) {
       { name: "STORE", type: "r2_bucket", bucket_name: bucket },
       { name: "ACCESS_POLICY", type: "secret_text" },
       { name: gatewayVersionBinding, type: "version_metadata" },
-      {
-        name: "ENVIRONMENTS",
-        type: "durable_object_namespace",
-        class_name: "TrustedHost",
-        script_name: "synthetic-coordinator",
-      },
-      {
-        name: "ENVIRONMENT_SCOPE",
-        type: "plain_text",
-        text: "studio/welcome/production",
-      },
     ],
   });
   const retained = {

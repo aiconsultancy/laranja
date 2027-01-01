@@ -5,11 +5,10 @@ import { Ticket } from "../release/index.ts";
 import { uuid, Version } from "./gateway-version.ts";
 import { CliDigest } from "./runner.ts";
 
-// Shared by the independent updater and the read-only environment verifier.
 // Keep CLI dependencies and mutable provider calls outside these receipts.
 export const image =
   "oven/bun@sha256:87bb0c95059d336a4f0eeb75385e4035a6027e7323ac0d91587c2fa83e44123d";
-export const manifestFields = {
+export const SelfManifest = Schema.Struct({
   head: Revision,
   fingerprint: Build.fields.fingerprint,
   moduleDigest: Build.fields.moduleDigest,
@@ -17,10 +16,6 @@ export const manifestFields = {
   arch: Schema.Literals(["arm64", "x64"]),
   os: Schema.Literal("linux"),
   image: Schema.Literal(image),
-};
-export const SelfManifest = Schema.Struct({
-  ...manifestFields,
-  profile: Schema.optionalKey(Schema.Never),
 });
 
 export const account = Schema.String.check(

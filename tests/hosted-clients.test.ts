@@ -15,9 +15,7 @@ const request = (method: string, params?: unknown) =>
 const call = (name: string, args: unknown) =>
   request("tools/call", { name, arguments: args });
 const dispatch = (incoming: Request, change?: ChangeCall) =>
-  Effect.runPromise(
-    mcp(incoming, Effect.succeed([]), undefined, undefined, undefined, change),
-  );
+  Effect.runPromise(mcp(incoming, { active: Effect.succeed([]), change }));
 
 test("MCP discovers the hosted comparison and decision schemas when enabled", async () => {
   const unused: ChangeCall = () =>

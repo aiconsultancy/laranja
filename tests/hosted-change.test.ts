@@ -701,6 +701,18 @@ test("source movement and live permission changes fence older approval and selec
   );
 });
 
+test("a journal copied to another Change fails closed", async () => {
+  const { call, env, values } = fixture();
+  env.ACCESS_POLICY = JSON.stringify(hostedPolicy);
+  expect((await call(endpoint, sync(0))).status).toBe(200);
+  const [key, journal] =
+    [...values].find(([name]) => name.startsWith("changes/")) ?? [];
+  if (!key || !journal) throw new Error("Missing Change journal");
+  values.set(key.replace(/welcome$/, "other"), journal);
+  expect((await call(endpoint + "?changeId=other")).status).toBe(503);
+  expect((await call(endpoint + query)).status).toBe(200);
+});
+
 test("the hosted Change gate refuses malformed, unauthorised and competing commands", async () => {
   const { call, env, values } = fixture();
   const disabled = await call(endpoint, sync(0));

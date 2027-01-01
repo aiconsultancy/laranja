@@ -11,7 +11,7 @@ import {
   Scope,
   Termination,
   Timestamp,
-} from "../src/hosts/diagnostic-contract.ts";
+} from "./diagnostic-contract.ts";
 export { Release, Scope, Timestamp };
 
 export const limits = {

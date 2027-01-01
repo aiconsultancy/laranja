@@ -4,12 +4,16 @@ export interface Store {
     etag: string;
     size: number;
     uploaded?: Date;
+    customMetadata?: Readonly<Record<string, string>>;
     text(): Promise<string>;
     arrayBuffer(): Promise<ArrayBuffer>;
   } | null>;
   put(
     key: string,
     value: string,
-    options: { onlyIf: { etagMatches: string } | { etagDoesNotMatch: "*" } },
+    options: {
+      onlyIf: { etagMatches: string } | { etagDoesNotMatch: "*" };
+      customMetadata?: Record<string, string>;
+    },
   ): Promise<unknown>;
 }

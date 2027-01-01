@@ -3,9 +3,11 @@ import { expect } from "bun:test";
 import { Effect, Schema } from "effect";
 
 import { sha } from "../src/hosts/build.ts";
-import type { ProductionRelease } from "../src/hosts/environment-contract.ts";
 import { Comparison } from "../src/hosts/hosted-change.ts";
-import { readProjectRelease } from "../src/hosts/production-release.ts";
+import {
+  type ProductionRelease,
+  readProjectRelease,
+} from "../src/hosts/production-release.ts";
 import { projectSession } from "../src/hosts/project-route.ts";
 import { Registered, submissionDigest } from "../src/hosts/release.ts";
 import { Proposal } from "../src/preview-plan/index.ts";
@@ -216,7 +218,7 @@ export function studio(uploadedAt: number | null = epoch - 6 * hour) {
     const authenticate = Effect.suspend(() =>
       authorize(env.ACCESS_POLICY, request),
     );
-    const state = () => status ?? readProjectRelease(env.STORE, undefined);
+    const state = () => status ?? readProjectRelease(env.STORE);
     return Effect.runPromise(
       authenticate.pipe(
         Effect.map(
@@ -224,7 +226,7 @@ export function studio(uploadedAt: number | null = epoch - 6 * hour) {
             projectSession(
               env.STORE,
               actor,
-              { signal: request.signal, environment: undefined, authenticate },
+              { signal: request.signal, authenticate },
               state,
               () => Effect.fail(new Response(null, { status: 404 })),
             ).outcomes,

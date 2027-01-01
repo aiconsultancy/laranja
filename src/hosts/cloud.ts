@@ -41,6 +41,7 @@ import { historyHeader, previewHeader } from "./hosted-change.ts";
 import { importRequest, readImportPreview } from "./import-preview-client.ts";
 import { bundleDigest } from "./import-site.ts";
 import { account, Bucket, Resources } from "./platform-receipts.ts";
+import { type HistoryQuery, ReleaseHistory } from "./release-history.ts";
 import { Origin } from "./release-origin.ts";
 import {
   type Command,
@@ -478,9 +479,12 @@ export const executeRelease = Effect.fn("release.execute")(function* (
 type PreviewInputs = Omit<typeof Receipt.Type, "expires">;
 const readGateway = Effect.fn("release.readGateway")(function* <
   S extends Schema.Constraint,
->(phase: "handover" | "listing", schema: S) {
+>(
+  phase: "handover" | "listing",
+  schema: S,
+  path = phase === "listing" ? "/p/receipts" : "/p/handover",
+) {
   const { origin, protectedClient } = yield* gatewayConnection();
-  const path = phase === "listing" ? "/p/receipts" : "/p/handover";
   const reply = yield* protectedClient.get(origin + path).pipe(gatewayRead);
   if (reply.status === 401 || reply.status === 403) return yield* denied();
   if (reply.status !== 200) return yield* failed(phase);
@@ -565,6 +569,15 @@ export const fetchHandover = connected(
   }),
   "handover",
 );
+export const fetchHistory = ({ before }: typeof HistoryQuery.Type) =>
+  connected(
+    readGateway(
+      "handover",
+      ReleaseHistory,
+      "/p/history" + (before === undefined ? "" : "?before=" + String(before)),
+    ).pipe(Effect.map(({ data }) => data)),
+    "handover",
+  );
 export const verifySelf = Effect.fn("release.verifySelf")(
   function* (version: typeof Version.Type) {
     const { origin, protectedClient } = yield* gatewayConnection();

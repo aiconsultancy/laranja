@@ -253,7 +253,7 @@ export const projectLockoutIncident = (evidence: LockoutIncidentEvidence) =>
       recovery,
       nextAction:
         recovery.status === "verified"
-          ? "reconcile-coordinator"
+          ? "close-incident"
           : recovery.status === "denied"
             ? "investigate-owner-access"
             : "verify-recovery",

@@ -16,8 +16,8 @@ import { blockedPromotion } from "./handover.ts";
 import { hash } from "./import-site.ts";
 import type { Store } from "./store.ts";
 
-// Shared by the gateway and environment coordinator. The gateway derives
-// the selection from the journal, outside the public registration schema.
+// The gateway derives the selection from the journal, outside the public
+// registration schema.
 const StoredEvidence = Schema.Struct({
   ...Evidence.fields,
   selection: Schema.optionalKey(ReleaseSelection),

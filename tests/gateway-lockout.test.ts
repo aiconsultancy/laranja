@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import { readFileSync, readdirSync } from "node:fs";
-import { basename } from "node:path";
+import { chmodSync, readFileSync, readdirSync, symlinkSync } from "node:fs";
+import { basename, join } from "node:path";
 
 import { Clock, Effect, Schema } from "effect";
 import { TestClock } from "effect/testing";
@@ -37,6 +37,13 @@ const receipt = Schema.decodeUnknownEffect(
 const switchReceipt = Schema.decodeUnknownEffect(SwitchReceipt);
 const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 const servedVersionOf = Schema.decodeUnknownEffect(Version);
+// Both versions of an update must agree on the optional import credential.
+const withImportCredential = (bindings: typeof candidate.bundle.bindings) =>
+  bindings.map((entry) =>
+    entry.type === "version_metadata"
+      ? { name: "GITHUB_IMPORT_TOKEN", type: "secret_text" }
+      : entry,
+  );
 
 test("owner identity and version in an unsuccessful or partial response cannot establish access", () =>
   Effect.runPromise(
@@ -219,7 +226,7 @@ test("keeps one lockout incident through an interrupted rollback and fresh owner
       advisory: true,
       incidentId: reported.incidentId,
       incident: "confirmed",
-      nextAction: "reconcile-coordinator",
+      nextAction: "close-incident",
       recovery: { status: "verified", receipt: recoveredReceipt, probe: fresh },
     });
     expect(recovered.failure).toEqual(failed);
@@ -337,11 +344,7 @@ test("verify the retained bundle before a switch or a reconciliation", () =>
         },
         {
           ...retained.bundle,
-          bindings: bindings.map((entry) =>
-            entry.text === "studio/welcome/production"
-              ? { ...entry, text: "studio/other/production" }
-              : entry,
-          ),
+          bindings: withImportCredential(bindings),
         },
         {
           ...retained.bundle,
@@ -416,13 +419,9 @@ test.each([
     },
   },
   {
-    change: "coordinator scope",
+    change: "import credential binding",
     patch: {
-      bindings: candidate.bundle.bindings.map((binding) =>
-        binding.text === "studio/welcome/production"
-          ? { ...binding, text: "studio/different/production" }
-          : binding,
-      ),
+      bindings: withImportCredential(candidate.bundle.bindings),
     },
   },
 ])(
@@ -463,6 +462,27 @@ test.each([
       );
     }).pipe(Effect.scoped, Effect.runPromise),
 );
+
+test("reconciliation reads only a private, unlinked directory", () =>
+  Effect.gen(function* () {
+    const directory = yield* operatorDirectory;
+    approve(directory);
+    const other = yield* operatorDirectory;
+    const linked = join(other, "linked");
+    symlinkSync(directory, linked);
+    const provider = gatewayProvider({ initialHistory: rollbackHistory });
+    const reconcile = (path: string) =>
+      provider.run("reconcile-rollback-self", path);
+    for (const mode of [0o755, 0o770, 0o1700]) {
+      chmodSync(directory, mode);
+      expect((yield* Effect.flip(reconcile(directory))).phase).toBe("update");
+    }
+    chmodSync(directory, 0o700);
+    for (const path of [linked, join(other, "missing")])
+      expect((yield* Effect.flip(reconcile(path))).phase).toBe("update");
+    expect(provider.requests).toEqual([]);
+    expect(yield* reconcile(directory)).toContain("rolled-back");
+  }).pipe(Effect.scoped, Effect.runPromise));
 
 test("reconciliation rejects changed approval bytes before contacting the provider", () =>
   Effect.gen(function* () {

@@ -42,13 +42,13 @@ test("MCP advertises and dispatches import_preview only with a publisher", async
       expect(input).toEqual(source);
       return receipt;
     });
-  const disabled = await Effect.runPromise(mcp(discovery(), active));
+  const disabled = await Effect.runPromise(mcp(discovery(), { active }));
   expect(await disabled.text()).not.toContain("import_preview");
-  const unavailable = await Effect.runPromise(mcp(call(), active));
+  const unavailable = await Effect.runPromise(mcp(call(), { active }));
   expect(await unavailable.text()).toContain("-32602");
 
   const enabled = await Effect.runPromise(
-    mcp(discovery(), active, undefined, publish),
+    mcp(discovery(), { active, publish }),
   );
   expect(await enabled.json()).toMatchObject({
     result: {
@@ -69,9 +69,7 @@ test("MCP advertises and dispatches import_preview only with a publisher", async
       ],
     },
   });
-  const response = await Effect.runPromise(
-    mcp(call(), active, undefined, publish),
-  );
+  const response = await Effect.runPromise(mcp(call(), { active, publish }));
   const structuredContent = {
     previews: [
       {
@@ -96,12 +94,14 @@ test("MCP import only dispatches valid requests with IDs and allowed transport",
   let published = 0;
   const dispatch = (incoming: Request) =>
     Effect.runPromise(
-      mcp(incoming, Effect.succeed([]), undefined, () =>
-        Effect.sync(() => {
-          published++;
-          return receipt;
-        }),
-      ),
+      mcp(incoming, {
+        active: Effect.succeed([]),
+        publish: () =>
+          Effect.sync(() => {
+            published++;
+            return receipt;
+          }),
+      }),
     );
   expect((await dispatch(request(importCall))).status).toBe(202);
   expect(
@@ -147,12 +147,11 @@ test("MCP import reports safe tool errors for source and storage failures", asyn
     [429, "try again"],
   ] as const) {
     const response = await Effect.runPromise(
-      mcp(
-        request({ ...importCall, id: 1 }),
-        Effect.succeed([]),
-        undefined,
-        () => Effect.fail(new Response("private failure detail", { status })),
-      ),
+      mcp(request({ ...importCall, id: 1 }), {
+        active: Effect.succeed([]),
+        publish: () =>
+          Effect.fail(new Response("private failure detail", { status })),
+      }),
     );
     expect(response.status).toBe(200);
     const body = await response.text();
@@ -177,16 +176,14 @@ test("MCP import reports GitHub refusal and rate limits without replay or provid
   ] as const) {
     let attempts = 0;
     const response = await Effect.runPromise(
-      mcp(
-        request({ ...importCall, id: 1 }),
-        Effect.succeed([]),
-        undefined,
-        () =>
+      mcp(request({ ...importCall, id: 1 }), {
+        active: Effect.succeed([]),
+        publish: () =>
           Effect.gen(function* () {
             attempts++;
             return yield* Effect.fail(reason);
           }),
-      ),
+      }),
     );
     expect(attempts).toBe(1);
     expect(response.status).toBe(200);

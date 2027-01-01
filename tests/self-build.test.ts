@@ -13,6 +13,7 @@ import { Effect, Layer, Schema, type Brand } from "effect";
 
 import { image, sha } from "../src/hosts/build.ts";
 import { Origin } from "../src/hosts/cloud.ts";
+import { localGit } from "../src/hosts/git.ts";
 import { selfCard } from "../src/hosts/self-archive.ts";
 import {
   SelfBuilder,
@@ -24,7 +25,12 @@ import {
   unpack,
   selfInputs,
 } from "../src/hosts/self-build.ts";
-import { Revision, Snapshots } from "../src/preview-plan/index.ts";
+import {
+  RepositoryPath,
+  Revision,
+  Snapshots,
+  type Snapshot,
+} from "../src/preview-plan/index.ts";
 
 type Has<A extends Brand.Brand<"CliDigest">> = A;
 export type Contract = Has<typeof SelfManifest.Type.cliDigest>;
@@ -123,6 +129,56 @@ test("the builder refuses stale approvals and missing dependency pins before com
         Snapshots.of({ head: snapshot, base: () => snapshot }),
       ),
     ),
+  );
+});
+
+test("the builder refuses substituted or irregular inputs and stages only source files", () => {
+  const prepare = (files: Snapshot["files"]) => {
+    const snapshot = Effect.succeed({ revision: head, files });
+    return selfInputs(head).pipe(
+      Effect.provideService(
+        Snapshots,
+        Snapshots.of({ head: snapshot, base: () => snapshot }),
+      ),
+    );
+  };
+  const source = RepositoryPath.make("src/hosts/cli.ts");
+  return Effect.runPromise(
+    Effect.gen(function* () {
+      const committed = yield* (yield* Snapshots).head;
+      const entry = (path: typeof RepositoryPath.Type) => {
+        const file = committed.files.get(path);
+        if (!file) throw new Error("Missing " + path);
+        return file;
+      };
+      const pinned = dependencyPins.map(([name]) => RepositoryPath.make(name));
+      const files = new Map(
+        [...pinned, source].map((path) => [path, entry(path)] as const),
+      );
+      const inputs = yield* prepare(files);
+      expect(inputs.source).toStartWith("src/hosts/cli.ts ");
+      expect(inputs.source.trimEnd().split("\n")).toHaveLength(1);
+      for (const path of pinned) {
+        expect(inputs.dependencies).toContain(" > " + path + " && ");
+        for (const changed of [
+          entry(source),
+          { ...entry(path), regular: false },
+        ])
+          expect(
+            (yield* Effect.flip(prepare(new Map(files).set(path, changed))))
+              .phase,
+          ).toBe("dependencies");
+      }
+      for (const [path, regular] of [
+        [source, false],
+        [RepositoryPath.make("src/hosts/cli.js"), true],
+      ] as const)
+        expect(
+          (yield* Effect.flip(
+            prepare(new Map(files).set(path, { ...entry(source), regular })),
+          )).phase,
+        ).toBe("self");
+    }).pipe(Effect.provide(localGit)),
   );
 });
 

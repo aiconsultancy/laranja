@@ -1,7 +1,6 @@
-import { Clock, Context, DateTime, Effect, Schema } from "effect";
+import { Clock, Effect, Schema } from "effect";
 import {
   createRemoteJWKSet,
-  errors,
   jwtVerify,
   type RemoteJWKSetOptions,
   type JWTPayload,
@@ -16,7 +15,7 @@ export { Principal } from "../release/index.ts";
 const Team = Schema.String.check(
   Schema.isPattern(/^[a-z][a-z0-9-]{0,62}$/),
 ).pipe(Schema.brand("TeamId"));
-export const Role = Schema.Literals(["Viewer", "Developer", "Admin"]);
+const Role = Schema.Literals(["Viewer", "Developer", "Admin"]);
 const Grant = Schema.Struct({
   team: Team,
   preview: Schema.NullOr(Role),
@@ -76,10 +75,7 @@ function identity(p: JWTPayload) {
   return;
 }
 
-export function grantsFor(
-  policy: typeof Policy.Type,
-  id: typeof Principal.Type,
-) {
+function grantsFor(policy: typeof Policy.Type, id: typeof Principal.Type) {
   return policy.grants.filter((g) =>
     policy.members.some((m) => m.principal === id && m.team === g.team),
   );
@@ -114,47 +110,7 @@ export function changeAuthority(
 
 const denied = () =>
   new Response(null, { status: 403, headers: { "Cache-Control": "no-store" } });
-// A future nbf can stop jose before it validates exp.
-function validWindow({ iat, exp, nbf }: JWTPayload) {
-  return (
-    typeof iat === "number" &&
-    typeof exp === "number" &&
-    Number.isFinite(iat) &&
-    Number.isFinite(exp) &&
-    iat < exp &&
-    (nbf === undefined || (Number.isFinite(nbf) && nbf < exp))
-  );
-}
-
-// jose checks the signature, issuer, audience and required claims before
-// these two time refusals. The promise mapper never performs journal I/O.
-function verifiedTimeRefusal(error: unknown) {
-  return (
-    ((error instanceof errors.JWTExpired && error.claim === "exp") ||
-      (error instanceof errors.JWTClaimValidationFailed &&
-        error.claim === "nbf" &&
-        error.reason === "check_failed")) &&
-    validWindow(error.payload) &&
-    Schema.is(Principal)(identity(error.payload))
-  );
-}
-
-// jose owns its signing-key lookup and may share it with another caller.
-// A private recovery reader must retain its lease until verification settles.
-export const JoinAccessVerification = Context.Reference<boolean>(
-  "laranja/hosts/JoinAccessVerification",
-  { defaultValue: () => false },
-);
-
-const awaitVerification = <A, E>(verify: Effect.Effect<A, E>) =>
-  Effect.flatMap(JoinAccessVerification, (join) =>
-    join ? Effect.uninterruptible(verify) : verify,
-  );
-
-export const verifier = (
-  options: RemoteJWKSetOptions = {},
-  time: "system" | "tracked" = "system",
-) => {
+export const verifier = (options: RemoteJWKSetOptions = {}) => {
   let cached:
     | {
         issuer: typeof Policy.Type.issuer;
@@ -164,10 +120,7 @@ export const verifier = (
   return Effect.fn("gateway.authorize")(function* (
     raw: string,
     request: Request,
-    onVerifiedTime?: (sampledMillis: number, checkedMillis: number) => void,
   ) {
-    if (onVerifiedTime && time !== "tracked")
-      return yield* Effect.fail(denied());
     const token = request.headers.get("Cf-Access-Jwt-Assertion");
     if (!token || token.length > 16384) return yield* Effect.fail(denied());
     const policy = yield* Schema.decodeEffect(Schema.fromJsonString(Policy))(
@@ -184,20 +137,6 @@ export const verifier = (
         ),
       };
     const { keys } = cached;
-    // Recovery must observe the exact JWT validation instant, including a
-    // backwards jump during key retrieval. All ordinary callers use jose's
-    // system clock. Tracked callers also check the session at commit.
-    const sampled =
-      time === "tracked" ? yield* Clock.currentTimeMillis : undefined;
-    // Attest both samples in memory, including on a verified refusal.
-    // Enrolment permits exactly these two effectful millisecond reads
-    // for a signed decision. Extra wall reads stop its operator.
-    // Only the operator can persist them after verification returns.
-    const verifiedTimes = Effect.gen(function* () {
-      const now = yield* Clock.currentTimeMillis;
-      if (sampled !== undefined) onVerifiedTime?.(sampled, now);
-      return now;
-    });
     const { payload } = yield* Effect.tryPromise({
       try: () =>
         jwtVerify(token, keys, {
@@ -205,38 +144,20 @@ export const verifier = (
           audience,
           algorithms: ["RS256"],
           requiredClaims: ["exp", "iat", "sub"],
-          ...(sampled === undefined
-            ? {}
-            : {
-                currentDate: DateTime.toDateUtc(DateTime.makeUnsafe(sampled)),
-              }),
         }),
-      catch: (error) =>
-        onVerifiedTime !== undefined && verifiedTimeRefusal(error),
-    }).pipe(
-      awaitVerification,
-      Effect.tapError((verified) => (verified ? verifiedTimes : Effect.void)),
-      Effect.mapError(denied),
-    );
+      catch: denied,
+    });
+    const now = yield* Clock.currentTimeMillis;
+    if (payload.iat === undefined || payload.iat > now / 1000)
+      return yield* Effect.fail(denied());
     const who = yield* Schema.decodeUnknownEffect(Principal)(
       identity(payload),
     ).pipe(Effect.mapError(denied));
-    if (onVerifiedTime && !validWindow(payload))
-      return yield* Effect.fail(denied());
-    const now = yield* verifiedTimes;
-    if (payload.iat === undefined || payload.iat > now / 1000)
-      return yield* Effect.fail(denied());
     const authority = changeAuthority(policy, who);
     const grants = grantsFor(policy, who);
     return {
       ...authority,
       requestOrigin: new URL(request.url).origin,
-      sessionActiveAt: (milliseconds: number) =>
-        payload.iat !== undefined &&
-        payload.exp !== undefined &&
-        Math.max(payload.iat, payload.nbf ?? payload.iat) <=
-          milliseconds / 1000 &&
-        milliseconds / 1000 < payload.exp,
       controller:
         policy.runner === who &&
         who.startsWith("service:") &&

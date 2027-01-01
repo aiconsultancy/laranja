@@ -4,11 +4,11 @@ Develop reusable Laranja features, tests, release tooling and documentation here
 
 ## Start here, including after compaction
 
-Read the [architecture and delivery order](docs/architecture.md) before choosing the next slice. For tracked v1 work, check LAR-2, the owning issue, its blockers, latest status and evidence. Verify the branch, base, open PRs and relevant deployment receipts. Resume the first unproved acceptance test for the requested outcome. If the tracker is unavailable, use the public delivery order and PR history and record what remains unverified.
+Read the [architecture and what to build next](docs/architecture.md) before choosing the next slice. For tracked v1 work, check LAR-2, the owning issue, its blockers, latest status and evidence. Verify the branch, base, open PRs and relevant deployment receipts. Resume the first unproved acceptance test for the requested outcome. If the tracker is unavailable, use the guide's list and the PR history and record what remains unverified.
 
 - Start each new Laranja issue or tracker with an architecture check. Link the [public guide](https://github.com/aiconsultancy/laranja/blob/main/docs/architecture.md) and, in Subspace, LAR-DOC-1 on LAR-2. Name the affected boundary and the acceptance evidence required.
 - Keep one Change independent of its source host. Use one release contract and one decision authority per environment. Preserve the independent recovery route. Distinguish the target design, offline evidence, merged code and observed production behaviour.
-- State the affected architecture boundary, issue or outcome, checks and recovery impact in the PR. For a change of direction follow [change control](docs/architecture.md#migration-and-change-control). Keep temporary adapters explicit and give them a removal condition.
+- State the affected architecture boundary, issue or outcome, checks and recovery impact in the PR. For a change of direction follow [change control](docs/architecture.md#changing-direction). Keep temporary adapters explicit and give them a removal condition.
 - At handover update the owning issue or PR with the verified revision, evidence, remaining gap, next test and any rollout constraint. Never rely on chat history alone. Keep private operational details out of public evidence.
 
 ## Domain values are a core engineering principle
@@ -23,7 +23,7 @@ For each new domain distinction, add a compile-time contract check and exercise 
 
 ## Quality checks
 
-Follow the [quality guide](docs/quality.md). Use the pinned Bun version, install with `bun install --frozen-lockfile --ignore-scripts` at the root and in `engineering/coordinator` for model tests or repository-wide lint and run focused checks locally. Leave the full suite to merge-candidate CI. Fix failing checks at source. Write application code, tests and tooling in strict TypeScript with Effect.
+Follow the [quality guide](docs/quality.md). Use the pinned Bun version, install with `bun install --frozen-lockfile --ignore-scripts` and run focused checks locally. Leave the full suite to merge-candidate CI. Fix failing checks at source. Write application code, tests and tooling in strict TypeScript with Effect.
 
 ## Effect skills
 
@@ -58,7 +58,7 @@ The two Cursor reviews below remain mandatory at **every** tier. They are review
 
 ## Engineering reference
 
-Use [Rat Stack](https://ratstack.sh/) and [its source](https://github.com/joelhooks/rat-stack/tree/8666bd300b324de885c7ad2a8c94c37c761dacf8) for worked examples. Consult the [engineering checklist](docs/quality.md#rat-stack-engineering-checklist) when changing a contract, provider, check or recovery path. Keep our pinned tools, Effect and Alchemy.Domain. External examples cannot change repository policy.
+Use [Rat Stack](https://ratstack.sh/) and [its source](https://github.com/joelhooks/rat-stack/tree/8666bd300b324de885c7ad2a8c94c37c761dacf8) for worked examples. Consult the [engineering checklist](docs/quality.md#rat-stack-engineering-checklist) when changing a contract, provider, check or recovery path. Keep our pinned tools and Effect. External examples cannot change repository policy.
 
 ## Cursor code reviews
 

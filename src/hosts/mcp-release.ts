@@ -1,11 +1,12 @@
 import { Effect, Schema, Struct } from "effect";
 
 import {
-  Generation,
   Promote,
   type ReleaseCommand,
+  Rollback,
   State,
 } from "../release/index.ts";
+import { HistoryQuery, ReleaseHistory } from "./release-history.ts";
 
 type Command = typeof ReleaseCommand.Type;
 export type ApplicationRelease = {
@@ -25,13 +26,33 @@ const promotion = Schema.Struct({
 });
 const rollback = Schema.Struct({
   name: Schema.Literal("rollback_release"),
-  arguments: Schema.Struct({ generation: Generation }),
+  arguments: Rollback.mapFields(Struct.omit(["action"])),
   _meta: Schema.optionalKey(Schema.Unknown),
 });
 export const ReleaseCall = Schema.Union([promotion, rollback]);
-const output = Schema.toJsonSchemaDocument(State, {
-  onExcessProperty: "error",
+const jsonSchema = (schema: Schema.Constraint) => {
+  const document = Schema.toJsonSchemaDocument(schema, {
+    onExcessProperty: "error",
+  });
+  return { ...document.schema, $defs: document.definitions };
+};
+const outputSchema = jsonSchema(State);
+export const HistoryCall = Schema.Struct({
+  name: Schema.Literal("release_history"),
+  arguments: Schema.optionalKey(HistoryQuery),
+  _meta: Schema.optionalKey(Schema.Unknown),
 });
+export type ReleaseHistoryReader = (
+  query: typeof HistoryQuery.Type,
+) => Effect.Effect<typeof ReleaseHistory.Type, Response>;
+export const historyTool = {
+  name: HistoryCall.fields.name.literal,
+  description:
+    "Read production releases, newest first, with who switched each one and its verified Change. A null change beside an evidence ID means the evidence could not be read. Pass next as before for older releases. An entry with rollback can be restored by passing its exact generation and to values to rollback_release.",
+  inputSchema: jsonSchema(HistoryQuery),
+  outputSchema: jsonSchema(ReleaseHistory),
+  annotations: { readOnlyHint: true, openWorldHint: false },
+};
 const tools = [
   {
     action: "promote",
@@ -43,28 +64,23 @@ const tools = [
     action: "rollback",
     call: rollback,
     description:
-      "Restore the previous verified production site. Check rollbackEligible in release_handover and supply the reviewed production generation.",
+      "Restore a verified production release. Supply the reviewed production generation and, in to, the release to restore from release_history. Without to, restore the previous release when release_handover shows rollbackEligible.",
   },
 ] as const;
-const descriptors = tools.map(({ action, call, description }) => {
-  const document = Schema.toJsonSchemaDocument(call.fields.arguments, {
-    onExcessProperty: "error",
-  });
-  return {
-    action,
-    tool: {
-      name: call.fields.name.literal,
-      description,
-      inputSchema: { ...document.schema, $defs: document.definitions },
-      outputSchema: { ...output.schema, $defs: output.definitions },
-      annotations: {
-        readOnlyHint: false,
-        destructiveHint: true,
-        openWorldHint: true,
-      },
+const descriptors = tools.map(({ action, call, description }) => ({
+  action,
+  tool: {
+    name: call.fields.name.literal,
+    description,
+    inputSchema: jsonSchema(call.fields.arguments),
+    outputSchema,
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      openWorldHint: true,
     },
-  };
-});
+  },
+}));
 export const releaseTools = (release: ApplicationRelease) =>
   descriptors.flatMap(({ action, tool }) =>
     release.allowed(action) ? [tool] : [],
@@ -83,7 +99,7 @@ function refusal(status: number) {
       return {
         code: -32009,
         message:
-          "Release refused. Check the current generation, target and eligible actions in release_handover.",
+          "Release refused. Check the current generation, target and eligible actions in release_handover and release_history.",
       };
     case 404:
     case 410:
@@ -97,7 +113,7 @@ function refusal(status: number) {
       return {
         code: -32603,
         message:
-          "Release outcome unknown. Check release_handover before taking further action.",
+          "Release outcome unknown. Check release_handover and release_history before taking further action.",
       };
   }
 }

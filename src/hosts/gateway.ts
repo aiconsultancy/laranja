@@ -1,19 +1,16 @@
 import { Buffer } from "node:buffer";
 import { randomBytes } from "node:crypto";
 
-import { Schema, Clock, DateTime, Effect, Layer } from "effect";
+import { Schema, Clock, DateTime, Effect } from "effect";
 
 import {
   EvidenceId,
   Key,
   Receipt,
   type Registration,
-  ReleaseChecks,
   ReleaseCommand,
   type ReleaseError,
-  State,
   Ticket,
-  decideRelease,
   requireCurrentGeneration,
   sameReceipt,
 } from "../release/index.ts";
@@ -21,7 +18,6 @@ import { verifier } from "./access.ts";
 import { coordinateChange, releaseSelection } from "./change-coordinator.ts";
 import {
   dashboard,
-  environmentPage,
   comparisonPage,
   comparisonError,
   dashboardEntries,
@@ -29,19 +25,7 @@ import {
   importError,
   importSuccess,
 } from "./dashboard.ts";
-import {
-  environmentBinding,
-  configured,
-  type ConnectedEnvironment,
-  type EnvironmentBindings,
-} from "./environment-binding.ts";
-import {
-  projectAccess,
-  commandBody,
-  form,
-  PipelineHandoff,
-} from "./gateway-input.ts";
-import { gatewayRoute } from "./gateway-route.ts";
+import { commandBody, form } from "./gateway-input.ts";
 import {
   gatewayVersionBinding,
   gatewayVersionHeader,
@@ -72,10 +56,12 @@ import {
 } from "./import-site.ts";
 import { mcp } from "./mcp.ts";
 import {
+  create,
   error,
   get,
   headers,
   load,
+  put,
   read,
   readTicket,
   recent,
@@ -91,13 +77,7 @@ import {
   servingState,
 } from "./production-release.ts";
 import { projectConfig } from "./project-config.ts";
-import {
-  type PipelineReader,
-  withPipeline,
-  projectPaths,
-  projectRoute,
-  projectSession,
-} from "./project-route.ts";
+import { projectPaths, projectRoute, projectSession } from "./project-route.ts";
 import {
   evidenceCodec,
   offerPath,
@@ -105,9 +85,13 @@ import {
   evidencePath,
   isReleaseError,
   readEvidence,
-  releaseFailure,
-  sameSelection,
 } from "./release-evidence.ts";
+import {
+  historyQuery,
+  type HistoryQuery,
+  readHistory,
+} from "./release-history.ts";
+import { switchRelease } from "./release-switch.ts";
 import {
   type Submission,
   submissionDigest,
@@ -120,7 +104,7 @@ import {
 import { runnerControl, runnerRoute } from "./runner.ts";
 import type { Store } from "./store.ts";
 export type { Store } from "./store.ts";
-interface Bindings extends EnvironmentBindings {
+interface Bindings {
   STORE: Store;
   ACCESS_POLICY: string;
   [gatewayVersionBinding]?: unknown;
@@ -142,9 +126,6 @@ const json = (value: unknown) =>
       "Cross-Origin-Resource-Policy": "same-origin",
     },
   });
-const create = { onlyIf: { etagDoesNotMatch: "*" } } as const;
-const put = (store: Store, ...args: Parameters<Store["put"]>) =>
-  Effect.tryPromise({ try: () => store.put(...args), catch: () => error(503) });
 // Reserve the random URL before publishing. A retry can finish an interrupted write.
 const reserve = Effect.fn("gateway.reserve")(function* (
   store: Store,
@@ -324,27 +305,6 @@ const register = Effect.fn("gateway.register")(function* (
   }
   return json({ evidence });
 });
-const releaseChecks = (
-  store: Store,
-  pending:
-    | {
-        readonly id: typeof EvidenceId.Type;
-        readonly proof: Effect.Success<ReturnType<typeof readEvidence>>;
-      }
-    | undefined,
-) =>
-  Layer.succeed(ReleaseChecks, {
-    evidence: (id) =>
-      pending?.id === id
-        ? Effect.succeed(pending.proof)
-        : readEvidence(store, id),
-    validateReceipt: (receipt) => validateReceipt(store, receipt),
-    verifyArtifact: (digest) =>
-      load(store, digest).pipe(
-        Effect.map((bundle) => bundle !== undefined),
-        Effect.mapError(releaseFailure),
-      ),
-  });
 const run = Effect.fn("gateway.run")(
   function* (store: Store, cmd: typeof WireCommand.Type, actor: Actor) {
     if (!actor.allowed(cmd.action)) return error(403);
@@ -354,37 +314,14 @@ const run = Effect.fn("gateway.run")(
       const ticket = yield* stage(store, cmd);
       return ticket instanceof Response ? ticket : json(ticket);
     }
-    const { state, etag } = yield* readPilotRelease(store);
+    const current = yield* readPilotRelease(store);
+    const { state } = current;
     if (cmd.action === "status") return json(state);
     yield* requireCurrentGeneration(state, cmd.generation);
     if (cmd.action === "register") {
       return yield* register(store, cmd, actor);
     }
-    const pending =
-      cmd.action === "promote"
-        ? { id: cmd.evidence, proof: yield* readEvidence(store, cmd.evidence) }
-        : undefined;
-    const next = yield* decideRelease(state, cmd, actor).pipe(
-      Effect.provide(releaseChecks(store, pending)),
-    );
-    const body = yield* Schema.encodeEffect(Schema.fromJsonString(State))(next);
-    // The final journal read admits forward traffic only after receipt and
-    // bundle validation. Rollback restores a previously authorised release.
-    if (pending) {
-      const current = yield* releaseSelection(
-        store,
-        actor,
-        pending.proof.receipt,
-      );
-      if (!sameSelection(current, pending.proof.selection)) return error(412);
-    }
-    const result = yield* put(
-      store,
-      "release",
-      body,
-      etag === undefined ? create : { onlyIf: { etagMatches: etag } },
-    );
-    return result ? next : error(409);
+    return yield* switchRelease(store, current, cmd, actor);
   },
   Effect.mapError((cause) =>
     isReleaseError(cause) ? error(releaseStatus[cause.reason]) : cause,
@@ -407,14 +344,11 @@ function route(path: string) {
 const serve = Effect.fn("gateway.serve")(function* (
   store: Store,
   target: NonNullable<ReturnType<typeof route>>,
-  environment: ConnectedEnvironment,
 ) {
   const { preview, css } = target;
   const ticket = preview ? yield* readTicket(store, preview) : null;
   if (ticket instanceof Response) return ticket;
-  const serving = ticket
-    ? null
-    : yield* environment?.serving ?? servingState(store);
+  const serving = ticket ? null : yield* servingState(store);
   const digest = ticket ? ticket.artifactDigest : serving?.current;
   if (!digest) return error(404);
   const bundle = yield* load(store, digest);
@@ -473,6 +407,13 @@ const readHandover = Effect.fn("gateway.handover")(function* (
   };
   return result;
 });
+const readReleases = Effect.fn("gateway.releases")(
+  function* (store: Store, actor: Actor, query: typeof HistoryQuery.Type) {
+    const { state, release } = yield* readPilotRelease(store);
+    return yield* readHistory(store, actor, state, release, query);
+  },
+  Effect.mapError(() => error(503)),
+);
 const runChange = (
   store: Store,
   actor: Actor,
@@ -593,10 +534,9 @@ const sources = Effect.fn("gateway.sources")(function* (
   );
   return result;
 });
-export function gatewayHandler(
+export function gateway(
   authorize: ReturnType<typeof verifier>,
   source: typeof fetchSite = makeGithubSource(),
-  preview?: PipelineReader,
 ) {
   const importPreview = Effect.fn("gateway.importPreview")(function* (
     env: Bindings,
@@ -649,23 +589,17 @@ export function gatewayHandler(
       ),
     ),
   );
-  const session = (
-    env: Bindings,
-    request: Request,
-    actor: Actor,
-    environment: ConnectedEnvironment,
-  ) =>
+  const session = (env: Bindings, request: Request, actor: Actor) =>
     projectSession(
       env.STORE,
       actor,
       {
         signal: request.signal,
-        environment: environment?.session,
         authenticate: Effect.suspend(() =>
           authorize(env.ACCESS_POLICY, request),
         ),
       },
-      () => readProjectRelease(env.STORE, environment),
+      () => readProjectRelease(env.STORE),
       Effect.fn("project.resume")(function* (query) {
         const policy = env.ACCESS_POLICY;
         const fresh = yield* authorize(policy, request);
@@ -687,22 +621,19 @@ export function gatewayHandler(
     request: Request,
     env: Bindings,
     actor: Actor,
-    environment: ConnectedEnvironment,
-    { project, current }: ReturnType<typeof withPipeline>,
+    canImport: boolean,
   ) =>
-    mcp(
-      request,
-      active(env.STORE),
-      actor.operator
+    mcp(request, {
+      active: active(env.STORE),
+      runner: actor.operator
         ? (id) =>
             runnerControl(
               env.STORE,
               actor,
               id ? { action: "request", id } : undefined,
-              environment?.runner,
             )
         : undefined,
-      canPublish(actor)
+      publish: canImport
         ? (input) =>
             importPreview(env, input).pipe(
               Effect.map(({ receipt }) => receipt),
@@ -713,18 +644,21 @@ export function gatewayHandler(
               ),
             )
         : undefined,
-      !environment && canReadReleaseView(actor)
+      handover: canReadReleaseView(actor)
         ? readHandover(env.STORE, actor, new URL(request.url))
         : undefined,
-      actor.changeScope
+      history: canReadReleaseView(actor)
+        ? (query) => readReleases(env.STORE, actor, query)
+        : undefined,
+      change: actor.changeScope
         ? (input) => runChange(env.STORE, actor, input)
         : undefined,
-      environment
-        ? undefined
-        : { allowed: actor.allowed, run: (cmd) => run(env.STORE, cmd, actor) },
-      actor.changeScope ? project : undefined,
-      current,
-    );
+      release: {
+        allowed: actor.allowed,
+        run: (cmd) => run(env.STORE, cmd, actor),
+      },
+      project: actor.changeScope ? session(env, request, actor) : undefined,
+    });
   const commandRequest = Effect.fn("gateway.command")(function* (
     request: Request,
     env: Bindings,
@@ -740,26 +674,6 @@ export function gatewayHandler(
       { onExcessProperty: "error" },
     );
     if (command._tag === "None") return error(400);
-    const environment = yield* environmentBinding(env, request);
-    const cmd = command.value;
-    if (environment) {
-      if (!actor.allowed(cmd.action)) return error(403);
-      if (cmd.action === "status") return json(yield* environment.state);
-      if (cmd.action === "register") {
-        yield* Effect.mapError(
-          requireCurrentGeneration(yield* environment.state, cmd.generation),
-          () => error(409),
-        );
-        return yield* register(env.STORE, cmd, actor).pipe(
-          Effect.mapError((cause) =>
-            isReleaseError(cause) ? error(releaseStatus[cause.reason]) : cause,
-          ),
-        );
-      }
-      // Only preview work may reach the local handler in coordinated mode.
-      if (!["preview", "record", "lookup"].includes(cmd.action))
-        return error(409);
-    }
     const result = yield* run(env.STORE, command.value, actor);
     return result instanceof Response ? result : json(result);
   });
@@ -776,15 +690,23 @@ export function gatewayHandler(
       version: metadata.value.id,
     } satisfies typeof GatewayVersionReply.Type);
   });
-  const handoverRequest = Effect.fn("gateway.handoverRequest")(function* (
+  const releaseView = Effect.fn("gateway.releaseView")(function* (
     request: Request,
     env: Bindings,
+    path: string,
   ) {
     const actor = yield* authorize(env.ACCESS_POLICY, request);
-    if (!canReadReleaseView(actor)) return error(403);
+    // History describes production alone, so it needs no preview grant.
+    const history = path === "/p/history";
+    if (!(history ? actor.allowed("status") : canReadReleaseView(actor)))
+      return error(403);
     if (request.method !== "GET") return getMethodError();
-    if (configured(env)) return error(409);
-    return json(yield* readHandover(env.STORE, actor, new URL(request.url)));
+    const url = new URL(request.url);
+    return json(
+      history
+        ? yield* readReleases(env.STORE, actor, yield* historyQuery(url))
+        : yield* readHandover(env.STORE, actor, url),
+    );
   });
   const changes = Effect.fn("gateway.changes")(function* (
     request: Request,
@@ -802,38 +724,29 @@ export function gatewayHandler(
   });
   const canPublish = (actor: Actor) =>
     actor.allowed("preview") && actor.allowed("record");
-  const displayCheck = (
-    env: Bindings,
-    request: Request,
-    actor: Actor,
-    environment: ConnectedEnvironment,
-  ) =>
+  const displayCheck = (env: Bindings, request: Request, actor: Actor) =>
     actor.changeScope && canReadReleaseView(actor)
-      ? session(env, request, actor, environment)
+      ? session(env, request, actor)
           .evidence.get({})
           .pipe(Effect.orElseSucceed(() => undefined))
       : Effect.succeed(undefined);
-  const environmentDashboard = (
-    request: Request,
-    actor: Actor,
-    environment: ConnectedEnvironment,
-  ) =>
-    !environment
-      ? Effect.succeed(error(404))
-      : canReadReleaseView(actor)
-        ? environmentPage(request, environment.session)
-        : Effect.succeed(error(403));
   const overview = Effect.fn("gateway.overview")(function* (
     request: Request,
     env: Bindings,
     actor: Actor,
-    environment: ConnectedEnvironment,
   ) {
     const canImport = canPublish(actor);
-    const data =
-      !environment && canReadReleaseView(actor)
-        ? yield* readHandover(env.STORE, actor, new URL(request.url))
-        : yield* active(env.STORE);
+    const showRelease = canReadReleaseView(actor);
+    const url = new URL(request.url);
+    const query = yield* historyQuery(url);
+    const data = showRelease
+      ? yield* readHandover(env.STORE, actor, url)
+      : yield* active(env.STORE);
+    const history = showRelease
+      ? yield* readReleases(env.STORE, actor, query).pipe(
+          Effect.orElseSucceed(() => null),
+        )
+      : undefined;
     const entries = dashboardEntries(data);
     const runner = actor.operator
       ? yield* runnerControl(env.STORE, actor).pipe(
@@ -842,10 +755,10 @@ export function gatewayHandler(
       : undefined;
     return yield* dashboard(data, runner, yield* DateTime.now, {
       canImport,
+      history,
       changes: Boolean(actor.changeScope),
-      showEnvironment: Boolean(environment) && canReadReleaseView(actor),
       showOutcome: Boolean(actor.changeScope) && canReadReleaseView(actor),
-      check: yield* displayCheck(env, request, actor, environment),
+      check: yield* displayCheck(env, request, actor),
       sources: yield* sources(env.STORE, entries),
     });
   });
@@ -853,9 +766,7 @@ export function gatewayHandler(
     request: Request,
     env: Bindings,
     actor: Actor,
-    environment: ConnectedEnvironment,
   ) {
-    if (environment) return error(409);
     const result = yield* submit(request, env.STORE, actor).pipe(
       Effect.catch((e) =>
         Effect.succeed(e instanceof Response ? e : error(503)),
@@ -863,19 +774,12 @@ export function gatewayHandler(
     );
     return result.status === 303 ? result : releaseError(result.status);
   });
-  const scopedInput = (path: string) =>
-    Boolean(preview) && (path === "/p/project" || path === "/p/mcp");
   const workspace = Effect.fn("gateway.workspace")(function* (
     request: Request,
     env: Bindings,
     path: string,
   ) {
-    const { actor, access } = yield* projectAccess(
-      request,
-      scopedInput(path),
-      () => env.ACCESS_POLICY,
-      authorize,
-    );
+    const actor = yield* authorize(env.ACCESS_POLICY, request);
     const { principal, allowed } = actor;
     if (path === "/p/identity" && request.method === "GET") {
       const response = json({
@@ -889,49 +793,20 @@ export function gatewayHandler(
       return response;
     }
     if (path === "/p/runner")
-      return yield* runnerRoute(
-        request,
-        env.STORE,
-        actor,
-        (yield* environmentBinding(env, request))?.runner,
-      );
+      return yield* runnerRoute(request, env.STORE, actor);
     if (!allowed("read")) return error(403);
-    const environment = yield* environmentBinding(env, request);
-    if (path === "/p/environment")
-      return yield* environmentDashboard(request, actor, environment);
+    if (projectPaths.includes(path))
+      return yield* projectRoute(path, request, session(env, request, actor));
+    const canImport = canPublish(actor);
     if (path === "/p/import")
-      return yield* importRequest(request, env, canPublish(actor));
-    if (projectPaths.includes(path)) {
-      const local = withPipeline(
-        session(env, request, actor, environment),
-        preview,
-        request,
-        { ...access, retainHistoryCheck: yield* PipelineHandoff },
-      );
-      const response =
-        path === "/p/mcp"
-          ? mcpRequest(request, env, actor, environment, local)
-          : projectRoute(path, request, local.project, local.current);
-      return yield* local.prepare(response);
-    }
+      return yield* importRequest(request, env, canImport);
+    if (path === "/p/mcp")
+      return yield* mcpRequest(request, env, actor, canImport);
     if (path === "/p/" && request.method === "POST")
-      return yield* submitSite(request, env, actor, environment);
+      return yield* submitSite(request, env, actor);
     if (request.method !== "GET") return error(405);
     if (path === "/p/receipts") return json(yield* active(env.STORE));
-    return yield* overview(request, env, actor, environment);
-  });
-  const platform = Effect.fn("gateway.platform")(function* (
-    request: Request,
-    env: Bindings,
-  ) {
-    if (request.method !== "POST") return error(405);
-    const actor = yield* authorize(env.ACCESS_POLICY, request);
-    if (!actor.operator) return error(403);
-    const configuredSite = yield* environmentBinding(env, request);
-    if (!configuredSite) return error(404);
-    return json(
-      yield* configuredSite.gateway(yield* commandBody(request, 1024)),
-    );
+    return yield* overview(request, env, actor);
   });
   const handle = Effect.fn("gateway.request")(function* (
     request: Request,
@@ -940,23 +815,22 @@ export function gatewayHandler(
     const path = new URL(request.url).pathname;
     if (path === "/p/change" || path === "/p/changes")
       return yield* changes(request, env, path === "/p/changes");
-    if (path === "/p/platform") return yield* platform(request, env);
-    if (path === "/p/handover") return yield* handoverRequest(request, env);
+    if (path === "/p/handover" || path === "/p/history")
+      return yield* releaseView(request, env, path);
     if (path === "/p/gateway-version")
       return yield* versionRequest(request, env);
     if (
       [
         ...projectPaths,
-        "/p/environment",
         "/p/import",
         "/p/runner",
         "/p/",
+        "/p/mcp",
         "/p/identity",
         "/p/receipts",
       ].includes(path)
-    ) {
+    )
       return yield* workspace(request, env, path);
-    }
     if (request.method === "GET") {
       const target = route(path);
       if (!target) return error(404);
@@ -964,31 +838,20 @@ export function gatewayHandler(
         const { allowed } = yield* authorize(env.ACCESS_POLICY, request);
         if (!allowed("read")) return error(403);
       }
-      return yield* serve(
-        env.STORE,
-        target,
-        yield* environmentBinding(env, request),
-      );
+      return yield* serve(env.STORE, target);
     }
     return path === "/_release"
       ? yield* commandRequest(request, env)
       : error(404);
   });
-  return gatewayRoute(handle, {
-    authorize,
-    session,
-    environmentDashboard,
-    scopedInput,
-    installed: Boolean(preview),
-  });
-}
-
-export function gateway(...args: Parameters<typeof gatewayHandler>) {
-  const handle = gatewayHandler(...args);
   return {
-    fetch(request: Request, env: Bindings) {
-      return Effect.runPromise(handle(request, env));
-    },
+    fetch: (request: Request, env: Bindings) =>
+      handle(request, env).pipe(
+        Effect.catch((e) =>
+          Effect.succeed(e instanceof Response ? e : error(503)),
+        ),
+        Effect.runPromise,
+      ),
   };
 }
 export default gateway(verifier());

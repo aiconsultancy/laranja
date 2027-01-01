@@ -3,27 +3,14 @@ import { mkdtempSync, writeFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { type Brand, ConfigProvider, Effect, Schema } from "effect";
+import { ConfigProvider, Effect } from "effect";
 
 import {
-  PipelineDeadline,
   projectRecovery,
   prepareProjectCommand,
   projectCommand,
 } from "../src/hosts/project-cli.ts";
-import { approval } from "./environment-client-fixture.ts";
 import { comparison } from "./hosted-client-fixture.ts";
-
-type Deadline<T extends Brand.Brand<"PipelineDeadline">> = T;
-export type OperatorDeadline = Deadline<
-  NonNullable<Parameters<typeof projectCommand>[1]>["pipeline"]["deadline"]
->;
-test("the local Pipeline deadline is a positive monotonic timestamp in nanoseconds", () => {
-  const valid = PipelineDeadline.make(1n);
-  expect(Schema.encodeSync(PipelineDeadline)(valid)).toBe(1n);
-  for (const invalid of [-1n, 0n, 1, "1"])
-    expect(Schema.is(PipelineDeadline)(invalid)).toBe(false);
-});
 
 const edit = { expected: 0, guidance: "Check the guide", warningHours: 3 };
 const apply = { ...edit, digest: "c".repeat(64) };
@@ -63,14 +50,6 @@ test("CLI selects the shared project operations and preserves exact file inputs"
       [["config", "get"], "get_project_config", {}],
       [["config", "plan", file, "--json"], "plan_project_config", edit],
       [["config", "apply", file], "apply_project_config", apply],
-      [["pipeline", "get", "--json"], "get_pipeline", {}],
-      [["environment", "get", "--json"], "get_environment", {}],
-      [["environment", "act", file], "act_environment", approval],
-      [
-        ["environment", "events", file, "--json"],
-        "get_environment_events",
-        { operation: approval.operation, after: "e".repeat(64) },
-      ],
       [["events", file, "--json"], "watch_change_events", query],
       [["observation", "get", "--json"], "get_observation", {}],
       [["observation", "probe"], "get_observation", {}],
@@ -97,15 +76,6 @@ test("CLI refuses malformed arguments, excess properties, symlinks and oversized
   try {
     symlinkSync(file, link);
     for (const [args, input] of [
-      [["environment", "act", file], { ...approval, actor: "user:spoof" }],
-      [["environment", "act", file], { ...approval, generation: -1 }],
-      [["pipeline", "get", file], {}],
-      [["environment", "get", file], {}],
-      [
-        ["environment", "events", file],
-        { operation: approval.operation, after: "bad" },
-      ],
-      [["environment", "events", file], { operation: "" }],
       [["events"], query],
       [["config", "plan"], edit],
       [["config", "get", file], edit],
@@ -149,12 +119,8 @@ test("recovery points at the matching operation after a stale or lost reply", ()
     expect(projectRecovery("config", phase)).toContain("config get");
     expect(projectRecovery("observation", phase)).toContain("observation get");
     expect(projectRecovery("outcome", phase)).toContain("outcome get");
-    expect(projectRecovery("environment", phase)).toContain("environment get");
     expect(projectRecovery("events", phase)).toContain("cursor");
     expect(projectRecovery("promote", phase)).toBeUndefined();
   }
-  expect(projectRecovery("pipeline", "access")).toContain(
-    "in-process operator host",
-  );
   expect(projectRecovery("config", "access")).toBeUndefined();
 });

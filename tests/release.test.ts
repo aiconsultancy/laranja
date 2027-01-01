@@ -27,7 +27,7 @@ export type Contract = [
   Has<"PreviewKey", typeof Ticket.Type.key>,
   Has<"PreviewExpiry", typeof Ticket.Type.expires>,
 ];
-test("persistent snapshots, racing promotions and one-step rollback", async () => {
+test("persistent snapshots, racing promotions and rollback", async () => {
   const { verified, call, send, values } = fixture();
   const a = await verified("first", 0);
   expect((await call("/")).status).toBe(404);
@@ -49,6 +49,33 @@ test("persistent snapshots, racing promotions and one-step rollback", async () =
   expect(await (await call("/")).text()).toBe("first");
   expect((await send({ action: "rollback", generation: 3 })).status).toBe(409);
 });
+test("production files and an absent stylesheet identify the serving release, previews never do", async () => {
+  const { verified, call, send } = fixture();
+  const styled = await verified("welcome", 0, "body {}");
+  expect((await send(styled.promote)).status).toBe(200);
+  const check = async (
+    rows: readonly (readonly [string, number, string | null])[],
+  ) => {
+    for (const [path, status, generation] of rows) {
+      const response = await call(path);
+      expect(response.status).toBe(status);
+      expect(response.headers.get("X-Laranja-Generation")).toBe(generation);
+    }
+  };
+  await check([
+    ["/", 200, "1"],
+    ["/styles.css", 200, "1"],
+  ]);
+  const plain = await verified("intro", 1);
+  expect((await send(plain.promote)).status).toBe(200);
+  await check([
+    ["/", 200, "2"],
+    ["/styles.css", 404, "2"],
+    ["/p/" + styled.key + "/", 200, null],
+    ["/p/" + styled.key + "/styles.css", 200, null],
+    ["/p/" + plain.key + "/styles.css", 404, null],
+  ]);
+});
 test("rollback leaves the current release intact if previous bytes are missing", async () => {
   const { verified, send, values, call } = fixture();
   const first = await verified("first", 0);
@@ -68,7 +95,7 @@ test("serving stops on a malformed release pointer or missing files", async () =
   const pointer = values.get("release");
   if (typeof pointer !== "string") throw new Error("Missing release pointer");
   const next = await verified("next", 1);
-  const wrapped = `{"_tag":"PilotWriterFence","version":"r2-v1","pointer":${pointer}}`;
+  const wrapped = `{"pointer":${pointer}}`;
   for (const malformed of ["{}", "\uFEFF" + pointer, pointer + "}", wrapped]) {
     values.set("release", malformed);
     expect((await call("/")).status).toBe(503);
@@ -122,6 +149,17 @@ test("reject unauthorised, malformed, expired or corrupt releases", async () => 
         html: "YQ==",
         css: null,
         artifactDigest: "0".repeat(64),
+      })
+    ).status,
+  ).toBe(400);
+  // The digest matches the decoded bytes, but the encoding is not canonical.
+  expect(
+    (
+      await send({
+        action: "preview",
+        html: "YQ",
+        css: null,
+        artifactDigest: sha("index.html " + sha("a") + "\n"),
       })
     ).status,
   ).toBe(400);
@@ -480,6 +518,31 @@ test("MCP rejects foreign browser origins and invalid transports before storage"
       )
     ).status,
   ).toBe(202);
+  expect(
+    (
+      await worker.fetch(
+        new Request("https://example.com/p/mcp", {
+          method: "POST",
+          headers: {
+            "Cf-Access-Jwt-Assertion": owner,
+            "content-type": "text/plain",
+          },
+          body: "{}",
+        }),
+        env,
+      )
+    ).status,
+  ).toBe(415);
+  for (const [body, code] of [
+    ["{", -32700],
+    [JSON.stringify([]), -32600],
+    [JSON.stringify({ jsonrpc: "1.0", id: 1, method: "ping" }), -32600],
+    [JSON.stringify({ jsonrpc: "2.0", id: 1, method: "unknown" }), -32601],
+  ] as const) {
+    const reply = await request("https://example.com", undefined, body);
+    expect(reply.status).toBe(200);
+    expect(await reply.json()).toMatchObject({ error: { code } });
+  }
 });
 test("MCP accepts lengthless JSON but enforces the byte limit and version on notifications", async () => {
   const { env } = fixture();
@@ -794,7 +857,9 @@ test("dashboard binds promotion to checked evidence and protects both writes", a
   expect((await submit(undo, reader)).status).toBe(403);
   expect((await submit(undo)).status).toBe(303);
   expect(await (await call("/")).text()).toBe("live");
-  expect(await page()).not.toContain("Confirm rollback");
+  const restored = await page();
+  expect(restored).not.toContain("Restore the previous release?");
+  expect(restored).toContain("Restore generation 2?");
   const again = await verified("fresh", 3);
   env.ACCESS_POLICY = JSON.stringify({ ...policy, verifiers: [] });
   expect(await page()).not.toContain("Confirm promotion");

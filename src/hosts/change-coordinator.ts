@@ -1,4 +1,4 @@
-import { Array, Clock, Effect, Option, Result, Schema } from "effect";
+import { Array, Clock, Effect, Result, Schema } from "effect";
 
 import {
   CandidatePin,
@@ -13,12 +13,7 @@ import {
   ReleaseError,
   sameReceipt,
 } from "../release/index.ts";
-import {
-  changeAuthority,
-  grantsFor,
-  type Policy,
-  type verifier,
-} from "./access.ts";
+import type { changeAuthority, verifier } from "./access.ts";
 import {
   type ChangeDecision,
   type ChangeQuery,
@@ -29,7 +24,6 @@ import {
   DecisionEvent,
   type DecisionRecord,
   type PreviewFailure,
-  ReviewDigest,
   SyncChange,
   type VerifyCandidate,
 } from "./hosted-change.ts";
@@ -37,33 +31,6 @@ import { hash } from "./import-site.ts";
 import type { Store } from "./store.ts";
 
 type Actor = Effect.Success<ReturnType<ReturnType<typeof verifier>>>;
-// Bind authenticatedWith to the exact policy used during authentication.
-// Independently read the current policy under the live reservation.
-type SettingsFence = {
-  readonly authenticatedWith: (policy: typeof Policy.Type) => boolean;
-  readonly confirmPolicy: () => typeof Policy.Type | undefined;
-};
-// Atomically compare the ETag, exact predecessor (null on creation), live
-// policy, reservation and independent custody before advancing both copies.
-// Hosted stores must refuse forked writes. Keep the comparison in operator
-// custody and exclude the write conditions from the journal.
-export interface SettingsStore extends Pick<Store, "get"> {
-  putSettings(
-    key: string,
-    value: string,
-    options: Parameters<Store["put"]>[2] & {
-      readonly settingsPolicy: typeof Policy.Type;
-      readonly comparison: typeof Comparison.Type;
-      readonly predecessor: string | null;
-    },
-  ): ReturnType<Store["put"]>;
-}
-type JournalWriter =
-  | { readonly kind: "ordinary"; readonly store: Store }
-  | (SettingsFence & {
-      readonly kind: "git-settings";
-      readonly store: SettingsStore;
-    });
 type ChangeAuthority = ReturnType<typeof changeAuthority>;
 type Request = typeof ChangeQuery.Type | typeof ChangeWrite.Type;
 type Candidate = (typeof Comparison.Type.candidates)[number];
@@ -76,8 +43,6 @@ const verification = Schema.Struct({
   verifier: Principal,
 });
 const journal = Schema.Struct({
-  // Omit this field for ordinary Changes to preserve existing journal bytes.
-  purpose: Schema.optionalKey(Schema.Literal("git-settings")),
   snapshot: SyncChange,
   reportedBy: Principal,
   sequence: ChangeSequence,
@@ -224,10 +189,9 @@ function journalKey(
   actor: Pick<ChangeAuthority, "issuer" | "audience">,
   scope: typeof ChangeScope.Type,
   changeId: typeof ChangeQuery.Type.changeId,
-  purpose?: Journal["purpose"],
 ) {
   return [
-    purpose === "git-settings" ? "settings-changes" : "changes",
+    "changes",
     hash(actor.issuer + "\0" + actor.audience),
     scope.organizationId,
     scope.projectId,
@@ -235,27 +199,10 @@ function journalKey(
   ].join("/");
 }
 
-export function changeStreamId(
-  actor: Pick<ChangeAuthority, "issuer" | "audience">,
-  scope: typeof ChangeScope.Type,
-  changeId: typeof ChangeQuery.Type.changeId,
-  purpose?: Journal["purpose"],
-) {
-  return ChangeStreamId.make(hash(journalKey(actor, scope, changeId, purpose)));
-}
+const reviewDigest = (actor: Actor, bytes: string) =>
+  hash(actor.issuer + "\0" + actor.audience + "\0" + bytes);
 
-export const changeReviewDigest = (
-  actor: Pick<ChangeAuthority, "issuer" | "audience">,
-  bytes: string,
-) =>
-  ReviewDigest.make(hash(actor.issuer + "\0" + actor.audience + "\0" + bytes));
-
-function comparisonFor(
-  state: Journal,
-  actor: ChangeAuthority,
-  bytes: string,
-  canRead: boolean,
-) {
+function compare(state: Journal, actor: Actor, bytes: string) {
   const {
     snapshot: { change },
     sequence,
@@ -267,26 +214,21 @@ function comparisonFor(
     reviewCandidate(state, c, actor, selected),
   );
   const { proposal, proposalDigest } = currentProposal(change);
-  return {
+  return Schema.decodeUnknownEffect(Comparison)({
     scope: change.scope,
     proposal,
     proposalDigest,
     reportedBy,
     sequence,
-    review: changeReviewDigest(actor, bytes),
-    streamId: changeStreamId(
-      actor,
-      change.scope,
-      change.changeId,
-      state.purpose,
-    ),
+    review: reviewDigest(actor, bytes),
+    streamId: hash(journalKey(actor, change.scope, change.changeId)),
     settings: {
       origin: "site-policy",
       environment: "preview",
-      canReport: canRead && canAct(actor, "sync"),
-      canApprove: canRead && canAct(actor, "approve"),
-      canSelect: canRead && canAct(actor, "select"),
-      canVerify: canRead && canAct(actor, "verify"),
+      canReport: allowed(actor, "sync"),
+      canApprove: allowed(actor, "approve"),
+      canSelect: allowed(actor, "select"),
+      canVerify: allowed(actor, "verify"),
     },
     history: decisions,
     candidates: reviews.map((r) => r?.row),
@@ -297,55 +239,10 @@ function comparisonFor(
           current: reviews.some((r) => r?.current),
         }
       : null,
-  };
+  }).pipe(Effect.mapError(unavailable));
 }
 
-function compare(state: Journal, actor: Actor, bytes: string) {
-  return Schema.decodeUnknownEffect(Comparison)(
-    comparisonFor(state, actor, bytes, actor.allowed("read")),
-  ).pipe(Effect.mapError(unavailable));
-}
-
-function settingsViewer<T extends ChangeAuthority>(actor: T) {
-  return { ...actor, canSelectChange: () => false, canVerify: () => false };
-}
-
-// The committing actor wrote the last approval or the latest report.
-// Rebuild its exact comparison before retaining it independently.
-const readJournal = Schema.decodeUnknownOption(codec, strict);
-const readComparison = Schema.decodeUnknownOption(Comparison, strict);
-const sameComparison = Schema.toEquivalence(Comparison);
-export function settingsJournalMatches(
-  policy: typeof Policy.Type,
-  bytes: string,
-  comparison: typeof Comparison.Type,
-  viewer: "writer" | { readonly readBy: typeof Principal.Type } = "writer",
-) {
-  const decoded = readJournal(bytes);
-  if (Option.isNone(decoded) || decoded.value.purpose !== "git-settings")
-    return false;
-  const state = decoded.value;
-  const last = state.decisions.at(-1);
-  const writer = last?.sequence === state.sequence ? last.by : state.reportedBy;
-  const principal = viewer === "writer" ? writer : viewer.readBy;
-  const actor = settingsViewer(changeAuthority(policy, principal));
-  const authorized =
-    viewer === "writer"
-      ? actor.canApproveChange(principal)
-      : grantsFor(policy, principal).some((g) => g.preview !== null);
-  if (
-    !authorized ||
-    !policy.changeScope ||
-    !sameScope(policy.changeScope, state.snapshot.change.scope)
-  )
-    return false;
-  const expected = readComparison(
-    comparisonFor(state, actor, bytes, authorized),
-  );
-  return Option.isSome(expected) && sameComparison(expected.value, comparison);
-}
-
-export function receiptMatchesPin(
+function receiptMatchesPin(
   receipt: typeof Receipt.Type,
   pin: typeof CandidatePin.Type,
 ) {
@@ -436,7 +333,7 @@ const verifyPreview = Effect.fn("change.verifyPreview")(function* (
 ) {
   const { change } = state.snapshot;
   const { candidateId, receipt } = input;
-  if (input.review !== changeReviewDigest(actor, bytes))
+  if (input.review !== reviewDigest(actor, bytes))
     return yield* Effect.fail(reject(409));
   const pin = currentCandidatePin(change, candidateId);
   const candidate = change.candidates.find(
@@ -495,13 +392,7 @@ function allowed(
   actor: Actor,
   action: (typeof ChangeWrite.Type)["action"] | "read",
 ): boolean {
-  return actor.allowed("read") && canAct(actor, action);
-}
-
-function canAct(
-  actor: ChangeAuthority,
-  action: (typeof ChangeWrite.Type)["action"] | "read",
-): boolean {
+  if (!actor.allowed("read")) return false;
   switch (action) {
     case "read":
       return true;
@@ -518,7 +409,6 @@ function canAct(
 const keyFor = Effect.fn("change.key")(function* (
   actor: Actor,
   input: Request,
-  purpose?: Journal["purpose"],
 ) {
   const scope = actor.changeScope;
   if (!scope) return yield* Effect.fail(reject(404));
@@ -527,12 +417,12 @@ const keyFor = Effect.fn("change.key")(function* (
   if ("change" in input && !sameScope(scope, input.change.scope))
     return yield* Effect.fail(reject(403));
   const changeId = "change" in input ? input.change.changeId : input.changeId;
-  const key = journalKey(actor, scope, changeId, purpose);
-  return { key, scope, changeId, ...(purpose && { purpose }) };
+  const key = journalKey(actor, scope, changeId);
+  return { key, scope, changeId };
 });
 
 const load = Effect.fn("change.load")(function* (
-  store: Pick<Store, "get">,
+  store: Store,
   location: Effect.Success<ReturnType<typeof keyFor>>,
 ) {
   const { key, scope, changeId } = location;
@@ -551,8 +441,7 @@ const load = Effect.fn("change.load")(function* (
     : null;
   if (
     state &&
-    (state.purpose !== location.purpose ||
-      state.snapshot.change.changeId !== changeId ||
+    (state.snapshot.change.changeId !== changeId ||
       !sameScope(scope, state.snapshot.change.scope))
   )
     return yield* Effect.fail(unavailable());
@@ -565,11 +454,6 @@ const pinCodec = Schema.fromJsonString(CandidatePin);
 const PinDigest = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/)).pipe(
   Schema.brand("SelectedPinDigest"),
 );
-export const selectedPinDigest = (pin: typeof CandidatePin.Type) =>
-  Schema.encodeEffect(pinCodec)(pin).pipe(
-    Effect.map((encoded) => PinDigest.make(hash(encoded))),
-  );
-
 export const ReleaseSelection = Schema.Struct({
   streamId: ChangeStreamId,
   candidateId: CandidatePin.fields.candidateId,
@@ -657,14 +541,14 @@ export const releaseSelection = Effect.fn("change.releaseSelection")(function* (
     return yield* ReleaseError.make({ reason: "preview-expired" });
   // Bind the entire pin without copying source aliases or free text into
   // permanent release records. The sequence identifies this selection event.
-  const pinDigest = yield* selectedPinDigest(check.pin).pipe(
+  const encoded = yield* Schema.encodeEffect(pinCodec)(check.pin).pipe(
     Effect.mapError(() => ReleaseError.make({ reason: "unavailable" })),
   );
   return {
     streamId: ChangeStreamId.make(hash(key)),
     candidateId: check.pin.candidateId,
     generation: check.pin.generation,
-    pinDigest,
+    pinDigest: PinDigest.make(hash(encoded)),
     sequence: check.decision.sequence,
     selectedBy: check.decision.by,
     approvedBy: check.approvedBy,
@@ -682,25 +566,18 @@ function matchesExpected(input: Request, state: Journal | null) {
 
 // This is the single Change writer. One R2 object and one conditional write
 // linearise source refreshes, decisions and verification. Never touch release state.
-const coordinate = Effect.fn("change.coordinate")(function* (
-  writer: JournalWriter,
+export const coordinateChange = Effect.fn("change.coordinate")(function* (
+  store: Store,
   actor: Actor,
   input: Request,
   validate: ValidateReceipt,
 ) {
-  const purpose = writer.kind === "git-settings" ? writer.kind : undefined;
-  const location = yield* keyFor(actor, input, purpose);
+  const location = yield* keyFor(actor, input);
   const { key } = location;
-  const { state, bytes, etag } = yield* load(writer.store, location);
+  const { state, bytes, etag } = yield* load(store, location);
   if (!matchesExpected(input, state)) return yield* Effect.fail(reject(409));
   const commit = (next: Journal) =>
-    persist(
-      writer,
-      { key, etag, predecessor: state ? bytes : null },
-      next,
-      actor,
-      validate,
-    );
+    persist(store, { key, etag }, next, actor, validate);
   const read = (current: Journal) =>
     compare(current, actor, bytes).pipe(
       Effect.flatMap((view) => projectPreviews(view, current, actor, validate)),
@@ -713,7 +590,6 @@ const coordinate = Effect.fn("change.coordinate")(function* (
       return yield* read(state);
     return yield* commit({
       ...state,
-      ...(purpose && { purpose }),
       snapshot: input,
       reportedBy: actor.principal,
       sequence: ChangeSequence.make(input.expected + 1),
@@ -728,25 +604,9 @@ const coordinate = Effect.fn("change.coordinate")(function* (
     );
   return yield* commit(yield* decide(input, state, bytes, actor));
 });
-
-function confirmsActor(policy: typeof Policy.Type, actor: Actor) {
-  return (
-    policy.issuer === actor.issuer &&
-    policy.audience === actor.audience &&
-    policy.changeScope !== undefined &&
-    actor.changeScope !== undefined &&
-    sameScope(policy.changeScope, actor.changeScope) &&
-    changeAuthority(policy, actor.principal).canApproveChange(actor.principal)
-  );
-}
-
 const persist = Effect.fn("change.persist")(function* (
-  writer: JournalWriter,
-  target: {
-    readonly key: string;
-    readonly etag: string | undefined;
-    readonly predecessor: string | null;
-  },
+  store: Store,
+  target: { readonly key: string; readonly etag: string | undefined },
   next: Journal,
   actor: Actor,
   validate: ValidateReceipt,
@@ -762,59 +622,16 @@ const persist = Effect.fn("change.persist")(function* (
   if (new TextEncoder().encode(encoded).length > limit)
     return yield* Effect.fail(reject(413));
   const view = yield* compare(next, actor, encoded);
-  const clock = writer.kind === "git-settings" ? yield* Clock.Clock : undefined;
-  const condition: Parameters<Store["put"]>[2] = {
-    onlyIf:
-      etag !== undefined ? { etagMatches: etag } : { etagDoesNotMatch: "*" },
-  };
-  const denied = Symbol();
   const saved = yield* Effect.tryPromise({
-    try: () => {
-      if (writer.kind === "ordinary")
-        return writer.store.put(key, encoded, condition);
-      if (!clock || !actor.sessionActiveAt(clock.currentTimeMillisUnsafe()))
-        throw denied;
-      const settingsPolicy = writer.confirmPolicy();
-      if (
-        !settingsPolicy ||
-        !confirmsActor(settingsPolicy, actor) ||
-        writer.authenticatedWith(settingsPolicy) !== true
-      )
-        throw denied;
-      return writer.store.putSettings(key, encoded, {
-        ...condition,
-        settingsPolicy,
-        comparison: view,
-        predecessor: target.predecessor,
-      });
-    },
-    catch: (error) => (error === denied ? reject(403) : unavailable()),
+    try: () =>
+      store.put(key, encoded, {
+        onlyIf:
+          etag !== undefined
+            ? { etagMatches: etag }
+            : { etagDoesNotMatch: "*" },
+      }),
+    catch: unavailable,
   });
   if (!saved) return yield* Effect.fail(reject(409));
   return yield* projectPreviews(view, next, actor, validate);
 });
-
-// Purpose is fixed by the trusted entrypoint, never by the wire request.
-export const coordinateChange = (
-  store: Store,
-  actor: Actor,
-  input: Request,
-  validate: ValidateReceipt,
-) => coordinate({ kind: "ordinary", store }, actor, input, validate);
-
-export const coordinateSettingsChange = (
-  store: SettingsStore,
-  actor: Actor & SettingsFence,
-  input: Request,
-) =>
-  coordinate(
-    {
-      kind: "git-settings",
-      store,
-      authenticatedWith: actor.authenticatedWith,
-      confirmPolicy: actor.confirmPolicy,
-    },
-    settingsViewer(actor),
-    input,
-    () => Effect.fail(reject(403)),
-  );
