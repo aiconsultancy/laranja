@@ -409,6 +409,31 @@ const listPreviews = Effect.fn("mcp.listPreviews")(function* <E>(
     return toolError(-32603, "Preview records unavailable");
   return yield* structured(previewList(rows.value, endpoint));
 });
+interface Providers<E, F> {
+  readonly active: Effect.Effect<typeof Recent.Type, E>;
+  readonly runner: Runner | undefined;
+  readonly publish: Publisher | undefined;
+  readonly handover: Effect.Effect<typeof Handover.Type, F> | undefined;
+  readonly change: ChangeCall | undefined;
+  readonly project: ProjectSession | undefined;
+  readonly release: ApplicationRelease | undefined;
+  readonly history: ReleaseHistoryReader | undefined;
+}
+function availableTools<E, F>(providers: Providers<E, F>) {
+  const { release, project } = providers;
+  return [
+    tool,
+    ...(providers.runner ? runnerTools : []),
+    ...(providers.publish ? [importTool] : []),
+    ...(providers.handover ? [handoverTool] : []),
+    ...(providers.history ? [historyTool] : []),
+    ...(providers.change ? changeTools : []),
+    ...(release ? releaseTools(release) : []),
+    ...(project
+      ? operations.filter((op) => op.allowed(project)).map((op) => op.tool)
+      : []),
+  ];
+}
 const dispatch = Effect.fn("mcp.tool")(function* <E, F>(
   params: unknown,
   endpoint: URL,
@@ -421,16 +446,7 @@ const dispatch = Effect.fn("mcp.tool")(function* <E, F>(
     release,
     project,
     history,
-  }: {
-    active: Effect.Effect<typeof Recent.Type, E>;
-    runner: Runner | undefined;
-    publish: Publisher | undefined;
-    handover: Effect.Effect<typeof Handover.Type, F> | undefined;
-    change: ChangeCall | undefined;
-    project: ProjectSession | undefined;
-    release: ApplicationRelease | undefined;
-    history: ReleaseHistoryReader | undefined;
-  },
+  }: Providers<E, F>,
 ) {
   if (project && isProjectCall(params))
     return yield* dispatchProject(project, params);
@@ -464,8 +480,6 @@ const dispatch = Effect.fn("mcp.tool")(function* <E, F>(
       return yield* listPreviews(active, endpoint);
   }
 });
-const projectTools = (project: ProjectSession) =>
-  operations.filter((op) => op.allowed(project)).map((op) => op.tool);
 export const mcp = Effect.fn("gateway.mcp")(function* <E, F>(
   request: Request,
   active: Effect.Effect<typeof Recent.Type, E>,
@@ -479,6 +493,16 @@ export const mcp = Effect.fn("gateway.mcp")(function* <E, F>(
     history?: ReleaseHistoryReader,
   ]
 ) {
+  const providers = {
+    active,
+    runner,
+    publish,
+    handover,
+    change,
+    release,
+    project,
+    history,
+  };
   const endpoint = new URL(request.url);
   const rejection = validate(request, endpoint.origin);
   if (rejection) return rejection;
@@ -513,32 +537,12 @@ export const mcp = Effect.fn("gateway.mcp")(function* <E, F>(
     case "ping":
       return result({});
     case "tools/list":
-      return result({
-        tools: [
-          tool,
-          ...(runner ? runnerTools : []),
-          ...(publish ? [importTool] : []),
-          ...(handover ? [handoverTool] : []),
-          ...(history ? [historyTool] : []),
-          ...(change ? changeTools : []),
-          ...(release ? releaseTools(release) : []),
-          ...(project ? projectTools(project) : []),
-        ],
-      });
+      return result({ tools: availableTools(providers) });
     case "tools/call":
       return reply({
         jsonrpc: "2.0",
         id,
-        ...(yield* dispatch(params, endpoint, {
-          active,
-          runner,
-          publish,
-          handover,
-          change,
-          release,
-          project,
-          history,
-        })),
+        ...(yield* dispatch(params, endpoint, providers)),
       });
     default:
       return reply({
