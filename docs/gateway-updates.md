@@ -2,13 +2,9 @@
 
 Use a separate, reviewed Laranja CLI on a trusted operator machine. These commands switch the gateway Worker. They leave the runner CLI, application releases, Access applications, DNS, bucket contents and database schemas alone. Only use this path for reviewed, backwards-compatible updates to the standard gateway with one STORE bucket, one ACCESS_POLICY secret, an optional [GITHUB_IMPORT_TOKEN secret](install-previews.md#optional-github-authentication), an optional [Cloudflare version metadata binding](https://developers.cloudflare.com/workers/runtime-apis/bindings/version-metadata/) called CF_VERSION_METADATA, standard usage and no custom limits, placement or static asset configuration. Verify storage compatibility, checks, review evidence, private preview access and the exact source before approval. A Worker rollback cannot reverse writes to storage.
 
-A gateway that already uses the [environment coordinator](platform-evidence.md) must also have an external `ENVIRONMENTS` Durable Object namespace for `TrustedHost` and a plain-text `ENVIRONMENT_SCOPE`. Staging inherits these bindings from the exact previous version. The updater checks the namespace and scope again at promotion. Missing members, changed targets and partial configurations block the update. This path cannot add or remove a coordinator.
-
 Use one operator, one private directory per change and exclusive control of the Worker through verification or recovery. A local lock serialises changes in that directory. Cloudflare deployment writes have no conditional generation check here. Freeze dashboard edits, other deployers and secret rotations during the switch. Any other writer could race the final read or invalidate the recovery path. Leave the protected branch stable during approval.
 
 ## Upgrade a site with hosted Changes
-
-Keep one release writer. The [selected site rehearsal](../engineering/coordinator/README.md#selected-site-delivery) uses a dedicated test store. It has no production authority. To put a site under the coordinator, [start a new environment](../engineering/coordinator/README.md#start-an-environment) with its own gateway and store.
 
 Do not use a rolling update for the first switch to [selected release evidence](hosted-changes.md#promote-the-selected-site) on an existing site. Pause registration and production writes. Wait for policy propagation, drain requests and back up the store and policy. Retire any writer that skips selection checks and any reader that rejects the new proofs. Rehearse restoring the installation with a build that enforces selection. Verify saved offers without a selection fail, then register fresh evidence before reopening production writes. Keep the scope enabled.
 
@@ -32,12 +28,6 @@ The updater checks the remote head, local pair, existing private R2 objects and 
 ## Approve and promote
 
 An independent authorised maintainer must approve the exact plan including its SHA-256, source, artefacts, target, binding compatibility and recovery version. Record the decision separately. The digest identifies the plan. Authentication and separation of duties depend on who controls the operator credential. Never let a proposal supply its own approval. The CLI does not consult the review system or infer approval from CI.
-
-For a **coordinated gateway only**, [prepare the private evidence](platform-evidence.md#prepare-a-gateway-check) and obtain the independent decision first. Check that `LARANJA_ORIGIN` is the approved production gateway. For this single `promote-self` process supply its Cloudflare API token and the Access credentials of one direct production Admin. A person sets `LARANJA_ACCESS_JWT`. An agent sets its own `LARANJA_CLIENT_ID` and `LARANJA_CLIENT_SECRET`. Setting both is refused. That identity also needs preview access from the same grant, and the policy must name a runner and set `changeScope` to this production project. It cannot be the nominated delegate for the operation. Use a trusted operator environment that can hold both credentials. If that is unavailable, stop before promotion.
-
-Use a different identity from the one that approved the plan. The approval record does not name its approver, so Laranja cannot check this. Give the promoter no write access to CONTROL. The gateway and coordinator already running make this decision. Versions from before agents could promote still refuse them, so a person promotes the first update to a version that accepts agents.
-
-The updater sends only that Access identity and the gateway plan reference to `POST /p/platform`. Only the Cloudflare client receives the API bearer token. A refusal, missing response or different approval stops the switch. The updater then checks the live deployment and lease again. An installation without coordinator bindings still uses the original Cloudflare-only procedure. Keep the observer in its own Access shell and keep recovery independent.
 
 ~~~bash
 laranja promote-self "$directory" "$approved_digest"
@@ -140,7 +130,7 @@ laranja rollback-self "$directory" "$approved_digest" "$current_deployment_id"
 laranja status-self
 ~~~
 
-Before either traffic switch the independent CLI reads both Worker versions. It checks the approved module digests, STORE bucket, coordinator bindings and presence of the optional import secret. Staging, promotion and recovery require one `gateway.mjs` per version with canonical base64 content, as in the read-only reconciliation check. An older version can omit version metadata. If either version cannot be read or verified, keep writes frozen and use the independent recovery procedure. These checks cannot compare secret values or establish that a Worker enforces a coordinator hold.
+Before either traffic switch the independent CLI reads both Worker versions. It checks the approved module digests, STORE bucket and presence of the optional import secret. Staging, promotion and recovery require one `gateway.mjs` per version with canonical base64 content, as in the read-only reconciliation check. An older version can omit version metadata. If either version cannot be read or verified, keep writes frozen and use the independent recovery procedure. These checks cannot compare secret values.
 
 Rollback requires the exact deployment, approved version, promotion message and predecessor. It creates a new deployment of the retained version. Repeat the external health and permissions checks. If history differs, the prior version is unavailable, or compatibility is uncertain, stop and use the independent [recovery procedure](self-release.md#the-first-two-releases). Retain the protected plan and backup through the recovery window, then prune them under the installation's retention policy.
 
@@ -221,7 +211,7 @@ After rollback, add the final two files and set `ownerAfter` in the top
 level of `pins.json` to the numeric Unix millisecond checkpoint recorded
 above. Run the same command again. A missing recovery observation keeps
 the original denial visible. A missing or malformed checkpoint keeps the matching rollback receipt visible and recovery unverified. A new successful observation for the correct
-version and digest advances the next action to `reconcile-coordinator`.
+version and digest advances the next action to `close-incident`.
 
 Exit 1 means a fresh probe still shows an owner denial. Inspect `recovery.denialScope` separately from the original denial. If the
 verifier cannot confirm the version and bytes, `versionVerified` stays

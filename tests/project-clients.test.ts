@@ -134,6 +134,34 @@ test("an admin can plan on the dashboard and apply the exact file through MCP on
       .status,
   ).toBe(403);
 });
+test("the dashboard applies a reviewed plan once and refuses an incomplete form", async () => {
+  const { env, call } = site();
+  const fields = {
+    expected: "0",
+    warningHours: "3",
+    guidance: edit.guidance,
+  };
+  const submit = (input: Record<string, string>) =>
+    worker.fetch(browser(input), env);
+  const plan = await (await submit({ ...fields, action: "plan" })).text();
+  const digest = plan.match(/name="digest" value="([a-f0-9]{64})"/)?.[1];
+  if (!digest) throw new Error("Missing plan digest");
+  for (const invalid of [
+    { ...fields, action: "apply" },
+    { ...fields, digest, action: "save" },
+  ])
+    expect((await submit(invalid)).status).toBe(400);
+  const apply = { ...fields, digest, action: "apply" };
+  const applied = await submit(apply);
+  expect(applied.status).toBe(303);
+  expect(applied.headers.get("location")).toBe("/p/settings");
+  expect(
+    await (await call("/p/project", command("get_project_config"))).json(),
+  ).toMatchObject({ revision: 1, guidance: edit.guidance, warningHours: 3 });
+  const replay = await submit(apply);
+  expect(replay.status).toBe(409);
+  expect(await replay.text()).toContain("The settings changed");
+});
 test("public evidence is denied and production observation respects status access", async () => {
   const { call } = site();
   const op = command("get_observation");
@@ -268,8 +296,6 @@ test("an unreadable preference object leaves the independently authorised watch 
   );
   if (!key) throw new Error("Missing gateway settings");
   const schema = command("get_project_config_schema");
-  values.set(key, JSON.stringify({ key, owner: "git" }));
-  expect((await call("/p/project", schema)).status).toBe(409);
   values.set(key, "damaged");
   expect((await call("/p/project", schema)).status).toBe(503);
   const page = await (

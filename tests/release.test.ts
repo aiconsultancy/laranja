@@ -152,6 +152,17 @@ test("reject unauthorised, malformed, expired or corrupt releases", async () => 
       })
     ).status,
   ).toBe(400);
+  // The digest matches the decoded bytes, but the encoding is not canonical.
+  expect(
+    (
+      await send({
+        action: "preview",
+        html: "YQ",
+        css: null,
+        artifactDigest: sha("index.html " + sha("a") + "\n"),
+      })
+    ).status,
+  ).toBe(400);
   expect(values.size).toBe(0);
   const a = await stage("test");
   const path = "/p/" + a.key + "/";
@@ -507,6 +518,31 @@ test("MCP rejects foreign browser origins and invalid transports before storage"
       )
     ).status,
   ).toBe(202);
+  expect(
+    (
+      await worker.fetch(
+        new Request("https://example.com/p/mcp", {
+          method: "POST",
+          headers: {
+            "Cf-Access-Jwt-Assertion": owner,
+            "content-type": "text/plain",
+          },
+          body: "{}",
+        }),
+        env,
+      )
+    ).status,
+  ).toBe(415);
+  for (const [body, code] of [
+    ["{", -32700],
+    [JSON.stringify([]), -32600],
+    [JSON.stringify({ jsonrpc: "1.0", id: 1, method: "ping" }), -32600],
+    [JSON.stringify({ jsonrpc: "2.0", id: 1, method: "unknown" }), -32601],
+  ] as const) {
+    const reply = await request("https://example.com", undefined, body);
+    expect(reply.status).toBe(200);
+    expect(await reply.json()).toMatchObject({ error: { code } });
+  }
 });
 test("MCP accepts lengthless JSON but enforces the byte limit and version on notifications", async () => {
   const { env } = fixture();

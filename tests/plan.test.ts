@@ -296,27 +296,21 @@ test("preview rejects invalid agreements, Worker roots and symlink assets before
   });
 });
 
-test("the handover commands require an exact revision or approval and a private archive", () => {
+test("rollback reconciliation requires an exact approval and promoted deployment", () => {
   checkout((cwd, commit) => {
-    const head = commit();
+    commit();
     const dir = join(cwd, "recovery");
     mkdirSync(dir, { mode: 0o700 });
     const usage = cli(cwd, "--help").stdout.toString();
-    expect(usage).toContain("build-handover");
     expect(usage).toContain(
       "--catalog <file.json> [--manifest <laranja.yaml>]",
     );
-    expect(usage).toContain("verify-recovery");
     expect(usage).toContain(
       "reconcile-rollback-self <private-dir> <approval> <promoted-deployment>",
     );
     for (const args of [
-      ["build-handover", dir, head.slice(0, 7)],
-      ["build-handover", dir, head, "extra"],
       ["reconcile-rollback-self", dir, "a".repeat(64)],
       ["reconcile-rollback-self", dir, "a".repeat(64), "wrong-id"],
-      ["verify-recovery", dir, head],
-      ["verify-recovery", dir, "a".repeat(64), "extra"],
     ]) {
       const result = cli(cwd, ...args);
       expect(result.exitCode).toBe(1);
@@ -332,12 +326,6 @@ test("the handover commands require an exact revision or approval and a private 
     expect(unproved.exitCode).toBe(1);
     expect(unproved.stdout.toString()).toBe("");
     expect(unproved.stderr.toString()).toContain("Gateway check failed");
-    const incomplete = cli(cwd, "build-handover", dir, head);
-    expect(incomplete.exitCode).toBe(1);
-    expect(incomplete.stderr.toString()).toContain("Dependency files");
-    const missing = cli(cwd, "verify-recovery", dir, "0".repeat(64));
-    expect(missing.exitCode).toBe(1);
-    expect(missing.stdout.toString()).toBe("");
   });
 });
 

@@ -202,6 +202,23 @@ test("a proposal amendment invalidates prior evidence and selection without chan
         firstProposal,
         { ...replacement, adoption },
       ]);
+      const stored = Schema.encodeSync(Change)(amended);
+      expect(Schema.decodeSync(Change)(stored)).toEqual(amended);
+      const [original, adopted] = stored.proposals;
+      for (const broken of [
+        {
+          ...adopted,
+          adoption: { ...adoption, previousDigest: "0".repeat(64) },
+        },
+        replacement,
+        { ...adopted, proposal: original.proposal },
+      ])
+        expect(
+          Schema.decodeUnknownOption(Change)({
+            ...stored,
+            proposals: [original, broken],
+          })._tag,
+        ).toBe("None");
       expect(amended.evidence).toHaveLength(1);
       expect(amended.selections).toEqual([selection]);
       expect(currentCandidateEvidence(amended)).toEqual([]);

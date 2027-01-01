@@ -1,5 +1,0 @@
-{
-  "title": "Stop when the recovery record cannot be confirmed",
-  "layout": "side-by-side",
-  "panels": [{ "image": "wide-before.png" }, { "image": "wide-refused.png" }]
-}

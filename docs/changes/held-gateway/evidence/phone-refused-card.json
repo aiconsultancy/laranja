@@ -1,5 +1,0 @@
-{
-  "title": "Stop when the recovery record cannot be confirmed",
-  "layout": "side-by-side",
-  "panels": [{ "image": "phone-before.png" }, { "image": "phone-refused.png" }]
-}

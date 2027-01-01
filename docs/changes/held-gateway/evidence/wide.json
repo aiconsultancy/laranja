@@ -1,5 +1,0 @@
-{
-  "title": "Review the restored gateway before resuming writes",
-  "layout": "side-by-side",
-  "panels": [{ "image": "wide-before.png" }, { "image": "wide-after.png" }]
-}

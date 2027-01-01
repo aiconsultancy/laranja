@@ -1,5 +1,0 @@
-{
-  "title": "Show skipped tests alongside observed health",
-  "layout": "side-by-side",
-  "panels": [{ "image": "phone-before.png" }, { "image": "phone-after.png" }]
-}
