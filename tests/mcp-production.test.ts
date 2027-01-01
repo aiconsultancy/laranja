@@ -96,7 +96,9 @@ test("MCP promotes the reviewed offer and restores the previous bytes through th
   });
   expect(await (await send({ action: "status" })).json()).toEqual(restored);
   expect(await (await call("/")).text()).toBe("live");
-  expect(await (await call("/p/")).text()).not.toContain("Confirm rollback");
+  expect(await (await call("/p/")).text()).not.toContain(
+    "Restore the previous release?",
+  );
 });
 
 test("MCP enforces the same team, verifier and revision checks as the release command", async () => {

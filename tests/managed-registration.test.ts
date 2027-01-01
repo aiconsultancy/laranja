@@ -896,10 +896,15 @@ test.each([
       const rollback = { action: "rollback", generation: 2 };
       for (const token of readers)
         expect((yield* send(rollback, token)).status).toBe(403);
-      expect(writes).toEqual(["release"]);
+      expect(writes).toEqual(["releases/1", "release"]);
       expect((yield* send(rollback, owner)).status).toBe(200);
       expect(Buffer.from(yield* bytes("/", owner)).toString()).toBe("Prior");
-      expect(writes).toEqual(["release", "release"]);
+      expect(writes).toEqual([
+        "releases/1",
+        "release",
+        "releases/2",
+        "release",
+      ]);
       expect(rows()).toEqual(originalRows);
       expect(yield* served(preview, verifier)).toBe(expected);
       const status = yield* send({ action: "status" }, owner);

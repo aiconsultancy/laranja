@@ -176,9 +176,22 @@ The gateway checks access and receipt eligibility during the request. On scoped 
 
 R2 stores create-only bundles under `assets/<digest>` and immutable verification records under `verified/<id>`. The ID is the digest of the record, which includes the verifier principal and the full receipt. Keep both prefixes private, backed up and outside preview expiry rules. Registration retries with identical inputs and identity return the same ID. No build runs during promotion or rollback.
 
-To restore the previous verified release, use `laranja rollback --generation "$CURRENT_GENERATION" --json` with the latest observed generation. The gateway checks the previous evidence and bytes even after preview expiry. Removing the verifier blocks new promotion checks but leaves the already promoted rollback slot intact. Status reports the pointer without probing the stored objects. Check for both `previous` and `previousEvidence` in JSON. Legacy status can contain a previous digest alone. If a rollback record or bundle is missing or corrupt, restore the original object from a trusted backup under a write freeze. Re-registering a preview cannot repair a previous pointer. Rollback consumes the slot. Both operations advance generation. Concurrent HTML and CSS requests can straddle a cutover.
+### See past releases and roll back
 
-Existing live releases continue serving. A legacy digest without evidence cannot be a rollback target. To retain the current site for rollback, verify and promote its matching automatic preview before shipping a different site. Otherwise the first verified promotion starts with an empty rollback slot.
+`laranja history` lists releases from the newest, ten at a time. Each entry shows the generation, who switched it and when, and the Change, revision and verifier behind it. The dashboard and the `release_history` MCP tool show the same list to anyone who can read previews and production status. Only a production Admin sees a rollback offer.
+
+```sh
+laranja history
+laranja rollback --generation "$CURRENT_GENERATION" --to "$TARGET_GENERATION" --json
+```
+
+Any earlier verified release can be restored while its evidence and bundle remain in storage, even after its preview expires or its verifier loses access. Without `--to`, the command restores the release that the live one replaced. After a rollback that default is empty, because the release you just left may be faulty. Choose a target from the history instead.
+
+A rollback is a new generation, so it appears in the history too. If a reply is lost, read the history to see whether your switch happened before you retry. Concurrent HTML and CSS requests can straddle a cutover.
+
+The gateway saves the caller's identity in the same write that switches the release. Before the next switch it copies the outgoing release to `releases/<generation>`, which is never overwritten. Keep that prefix with `assets/` and `verified/`, private, backed up and outside preview expiry rules. Releases made by an older gateway show no caller. Those already replaced before the upgrade are missing from the list, except the one directly before the live release. An entry without evidence cannot be restored.
+
+If a stored record, its evidence or its bundle is missing or damaged, restore the original object from a trusted backup. Registering a new preview cannot repair it.
 
 A conflict leaves the losing request unapplied. On a timeout or failed public check the write may already have succeeded. Check status and the live URL before deciding whether to roll back. Status reads the pointer only. A missing release object means an empty installation. Protect it against deletion and keep an independent backup of the bucket for recovery from operator error. Restore under a write freeze and revoke old sessions and restore a generation above the highest recorded value before resuming. Never reset a generation to retry a command.
 

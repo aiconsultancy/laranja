@@ -45,6 +45,8 @@ import {
   RecoveryApproval,
   verifyRecovery,
 } from "./recovery-pair.ts";
+import { historyCommand } from "./release-history-cli.ts";
+import { isGeneration } from "./release-history.ts";
 import { Command } from "./release.ts";
 import { RunnerCommand, RunnerStatus, UpdateId } from "./runner.ts";
 import { selectedPreview } from "./selected-preview.ts";
@@ -62,7 +64,7 @@ import { watchSelf } from "./successor.ts";
 import { watch } from "./watch.ts";
 
 const usage =
-  "Usage: laranja config export\n       laranja config schema | get | plan <file.json|laranja.yaml> | apply <file.json> [--json]\n       pipeline get [--json] (in-process projectCommand API only)\n       laranja environment get | act <action.json> | events <query.json> [--json]\n       laranja events <query.json> [--json]\n       laranja observation get | probe | report <report.json> [--json]\n       laranja outcome get|record|accept <file.json> [--json]\n       laranja change github open <proposal.json> <plan.json> | refresh <workspace.json> | push <workspace.json> <headers.json> <body> | select <workspace.json> <candidate> <reviewed-revision> <reviewer> <reason> <evidence> <output.bundle>\n       laranja change open <proposal.json> <plan.json> | refresh <workspace.json> | submit <workspace.json> <candidate> <revision> | select <workspace.json> <candidate> <reviewer> <reason> <evidence> <output.bundle>\n       laranja change hosted compare <change-id> [--json]\n       laranja change hosted preview <proposal.json> <candidate-id> <expected-sequence> <review> [--json]\n       laranja change hosted approve|select <change-id> <candidate-id> <expected-sequence> <review> <reason> [--json]\n       laranja change hosted sync <workspace.json> <expected-sequence> [--json]\n       laranja runner-status | update-runner <update-id>\n       laranja status-self | stage-self <private-dir> | promote-self <private-dir> <approval> | rollback-self <private-dir> <approval> <deployment>\n       laranja reconcile-rollback-self <private-dir> <approval> <promoted-deployment>\n       laranja platform-evidence prepare <private-dir> <approval> <scope> <verified-proof.json>\n       laranja platform-evidence observe <version-uuid>\n       laranja platform-evidence <private-dir> <approval> <scope> <verified-proof.json> <promotion.json> <offer.json> <snapshot.json>\n       laranja verify-self <version-uuid>\n       laranja build-self <full-commit> [--json]\n       laranja build-handover <private-dir> <full-commit>\n       laranja verify-recovery <private-dir> <approval> [--pilot-only]\n       laranja watch-self <proposal.json> --branch <name> --state <directory> [--once | --retire]\n       laranja archive-self <full-commit> <fingerprint> [--json]\n       laranja announce-self <full-commit> <fingerprint> <proposal.json> <preview-origin> [--json]\n       laranja plan [--base <revision>] [--json [--detect [--catalog <file.json> [--manifest <laranja.yaml>]]]]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare | --persistent] [--json]\n       laranja watch <proposal.json> --root <site> --branch <name> [--once] [--json]\n       laranja import-preview <owner/repo-or-https> [--root <folder>] [--json]\n       laranja import-proposal <owner/repo-or-https> [--root <folder>]\n       laranja previews [--json]\n       laranja handover --json\n       laranja check-preview <proposal.json> --root <site> --key <key> --preview-head <revision> --candidate-head <revision> [--register-generation <n> | --verify-candidate <candidate-id> <expected-sequence> <review>] [--json]\n       laranja status | promote <key> --candidate-head <revision> --evidence <id> --generation <n> | rollback --generation <n> [--json]";
+  "Usage: laranja config export\n       laranja config schema | get | plan <file.json|laranja.yaml> | apply <file.json> [--json]\n       pipeline get [--json] (in-process projectCommand API only)\n       laranja environment get | act <action.json> | events <query.json> [--json]\n       laranja events <query.json> [--json]\n       laranja observation get | probe | report <report.json> [--json]\n       laranja outcome get|record|accept <file.json> [--json]\n       laranja change github open <proposal.json> <plan.json> | refresh <workspace.json> | push <workspace.json> <headers.json> <body> | select <workspace.json> <candidate> <reviewed-revision> <reviewer> <reason> <evidence> <output.bundle>\n       laranja change open <proposal.json> <plan.json> | refresh <workspace.json> | submit <workspace.json> <candidate> <revision> | select <workspace.json> <candidate> <reviewer> <reason> <evidence> <output.bundle>\n       laranja change hosted compare <change-id> [--json]\n       laranja change hosted preview <proposal.json> <candidate-id> <expected-sequence> <review> [--json]\n       laranja change hosted approve|select <change-id> <candidate-id> <expected-sequence> <review> <reason> [--json]\n       laranja change hosted sync <workspace.json> <expected-sequence> [--json]\n       laranja runner-status | update-runner <update-id>\n       laranja status-self | stage-self <private-dir> | promote-self <private-dir> <approval> | rollback-self <private-dir> <approval> <deployment>\n       laranja reconcile-rollback-self <private-dir> <approval> <promoted-deployment>\n       laranja platform-evidence prepare <private-dir> <approval> <scope> <verified-proof.json>\n       laranja platform-evidence observe <version-uuid>\n       laranja platform-evidence <private-dir> <approval> <scope> <verified-proof.json> <promotion.json> <offer.json> <snapshot.json>\n       laranja verify-self <version-uuid>\n       laranja build-self <full-commit> [--json]\n       laranja build-handover <private-dir> <full-commit>\n       laranja verify-recovery <private-dir> <approval> [--pilot-only]\n       laranja watch-self <proposal.json> --branch <name> --state <directory> [--once | --retire]\n       laranja archive-self <full-commit> <fingerprint> [--json]\n       laranja announce-self <full-commit> <fingerprint> <proposal.json> <preview-origin> [--json]\n       laranja plan [--base <revision>] [--json [--detect [--catalog <file.json> [--manifest <laranja.yaml>]]]]\n       laranja preview <proposal.json> --root <site> [--build | --cloudflare | --persistent] [--json]\n       laranja watch <proposal.json> --root <site> --branch <name> [--once] [--json]\n       laranja import-preview <owner/repo-or-https> [--root <folder>] [--json]\n       laranja import-proposal <owner/repo-or-https> [--root <folder>]\n       laranja previews [--json]\n       laranja handover --json\n       laranja history [--before <generation>] [--json]\n       laranja check-preview <proposal.json> --root <site> --key <key> --preview-head <revision> --candidate-head <revision> [--register-generation <n> | --verify-candidate <candidate-id> <expected-sequence> <review>] [--json]\n       laranja status | promote <key> --candidate-head <revision> --evidence <id> --generation <n> | rollback --generation <n> [--to <generation>] [--json]";
 const instructions = {
   arguments: usage,
   "github-connection":
@@ -112,7 +114,7 @@ const instructions = {
   access:
     "Access denied. Check your Access session or client credentials and the team grants for this environment.",
   conflict:
-    "Stale generation, unchanged target or no previous release. Run laranja status.",
+    "Stale generation, unchanged target or no such release. Run laranja status and laranja history.",
   dependencies:
     "Dependency files differ from the trusted builder. Review bun.lock, package.json, bunfig.toml and any coordinator pins before updating the builder.",
   update:
@@ -199,6 +201,15 @@ function render(result: Plan) {
   return rows.join("\n");
 }
 
+// Accept "--generation <n>" and, for a rollback, "--to <generation>".
+function parseGenerations(args: readonly string[]) {
+  const [flag, generation, toFlag, to, ...extra] = args;
+  if (flag !== "--generation" || !isGeneration(generation) || extra.length)
+    return undefined;
+  if (toFlag === undefined) return { generation: Number(generation) };
+  if (toFlag !== "--to" || !isGeneration(to)) return undefined;
+  return { generation: Number(generation), to: Number(to) };
+}
 const parseManagement = Effect.fn("cli.parseManagement")(function* (
   args: readonly string[],
 ) {
@@ -209,30 +220,22 @@ const parseManagement = Effect.fn("cli.parseManagement")(function* (
     (promotion[1] !== "--candidate-head" || promotion[3] !== "--evidence")
   )
     return yield* invalid();
-  const [flag, n] = rest;
-  if (
-    action === "status"
-      ? rest.length !== 0
-      : rest.length !== 2 ||
-        flag !== "--generation" ||
-        !n ||
-        !/^(0|[1-9][0-9]*)$/.test(n)
-  )
+  const generations = parseGenerations(rest);
+  if (action === "status" ? rest.length !== 0 : !generations)
     return yield* invalid();
   const command = yield* Schema.decodeUnknownEffect(Command)(
-    action === "status"
-      ? { action }
-      : {
-          action,
-          ...(promotion
-            ? {
-                key: promotion[0],
-                candidateHead: promotion[2],
-                evidence: promotion[4],
-              }
-            : {}),
-          generation: Number(n),
-        },
+    {
+      action,
+      ...(promotion
+        ? {
+            key: promotion[0],
+            candidateHead: promotion[2],
+            evidence: promotion[4],
+          }
+        : {}),
+      ...generations,
+    },
+    { onExcessProperty: "error" },
   ).pipe(Effect.mapError(invalid));
   if (command.action === "record") return yield* invalid();
   return command;
@@ -446,6 +449,7 @@ const gatewayCommands = [
   "reconcile-rollback-self",
   "verify-self",
   "handover",
+  "history",
 ];
 const verifySelfCommand = Effect.fn("cli.verifySelf")(function* (
   args: readonly string[],
@@ -466,6 +470,7 @@ const gatewayCommand = Effect.fn("cli.gateway")(function* (
   if (args[0] === "platform-evidence")
     return yield* Console.log(yield* platformEvidenceCommand(args));
   if (args[0] === "handover") return yield* releaseHandover(args);
+  if (args[0] === "history") return yield* historyCommand(args);
   if (args[0] === "verify-self") return yield* verifySelfCommand(args);
   return yield* Console.log(yield* selfUpdate(args));
 });

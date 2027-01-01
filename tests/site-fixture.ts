@@ -152,7 +152,9 @@ function fixture(
     journals.has(key) &&
     journals.get(key) === stored(key) &&
     forked.delete(key);
+  // R2 keeps both with the object version, in the same write as its body.
   let releaseUploaded: Date | undefined;
+  const metadata = new Map<string, Record<string, string>>();
   const STORE: Store = {
     async head(key) {
       const v = reservations.get(key)?.marker ?? values.get(key);
@@ -168,15 +170,17 @@ function fixture(
         ...(key === "release" && releaseUploaded
           ? { uploaded: releaseUploaded }
           : {}),
+        customMetadata: metadata.get(key) ?? {},
         text: async () => value,
         arrayBuffer: async () => buffer,
       };
     },
-    async put(key, value, { onlyIf }) {
+    async put(key, value, { onlyIf, customMetadata }) {
       if (reservations.has(key) || key.startsWith("settings-changes/"))
         return null;
       if (!matchesEtag(stored(key), onlyIf)) return null;
       write(key, value);
+      metadata.set(key, customMetadata ?? {});
       if (key === "release") releaseUploaded = releaseClock?.();
       return {};
     },

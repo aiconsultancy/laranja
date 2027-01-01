@@ -4,6 +4,7 @@ import { initialState, State } from "../release/index.ts";
 import type { ConnectedEnvironment } from "./environment-binding.ts";
 import { ReleaseServingTime } from "./environment-contract.ts";
 import { error, get } from "./preview-receipt.ts";
+import { liveRelease } from "./release-history.ts";
 import type { Store } from "./store.ts";
 
 const decodeState = Schema.decodeEffect(Schema.fromJsonString(State), {
@@ -22,14 +23,16 @@ const readRelease = Effect.fn("gateway.readRelease")(function* (store: Store) {
       new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes),
     catch: () => error(503),
   });
-  return { body, etag: item.etag, uploaded: item.uploaded };
+  return { item, body };
 });
 export const readPilotRelease = Effect.fn("gateway.state")(function* (
   store: Store,
 ) {
-  const item = yield* readRelease(store);
-  if (!item) return { state: initialState, etag: undefined };
-  const state = yield* decodeState(item.body);
+  const saved = yield* readRelease(store);
+  if (!saved)
+    return { state: initialState, etag: undefined, release: undefined };
+  const { item } = saved;
+  const state = yield* decodeState(saved.body);
   // R2 supplies the timestamp for this same object version. Round forward to
   // the next second to cover upload metadata with whole-second precision.
   const uploaded = item.uploaded?.getTime();
@@ -39,6 +42,7 @@ export const readPilotRelease = Effect.fn("gateway.state")(function* (
   return {
     state,
     etag: item.etag,
+    release: liveRelease(state, item),
     ...(Schema.is(ReleaseServingTime)(time) ? { servingBy: time } : {}),
   };
 });

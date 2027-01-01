@@ -152,6 +152,7 @@ test("handover reports scope, exact evidence, and unknown observations without a
     ...result.previews.flatMap((entry) =>
       entry.promotion ? [entry.promotion] : [],
     ),
+    { action: "rollback", generation: 2, to: 1 },
   ]);
   expect(dashboard).toContain("Awaiting evidence");
   expect(dashboard).toContain("In production");

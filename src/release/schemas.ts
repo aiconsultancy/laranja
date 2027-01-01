@@ -71,7 +71,32 @@ export const Promote = Schema.Struct({
   generation: Generation,
 });
 export type Promote = typeof Promote.Type;
-export const ReleaseCommand = Schema.Union([
-  Promote,
-  Schema.Struct({ action: Schema.Literal("rollback"), generation: Generation }),
+// Without `to`, restore the release that the live one replaced.
+export const Rollback = Schema.Struct({
+  action: Schema.Literal("rollback"),
+  generation: Generation,
+  to: Schema.optionalKey(Generation),
+});
+export type Rollback = typeof Rollback.Type;
+export const ReleaseCommand = Schema.Union([Promote, Rollback]);
+
+/** Who made a release live, and how. Saved in the same write as the release. */
+export const Switch = Schema.Union([
+  Schema.Struct({ action: Schema.Literal("promote"), by: Principal }),
+  Schema.Struct({
+    action: Schema.Literal("rollback"),
+    by: Principal,
+    restored: Generation,
+  }),
 ]);
+export const SwitchTime = Schema.Int.check(Schema.isGreaterThan(0)).pipe(
+  Schema.brand("ReleaseSwitchTime"),
+);
+// Older gateways saved neither the actor nor, at first, the evidence.
+export const ReleaseRecord = Schema.Struct({
+  generation: Generation.check(Schema.isGreaterThan(0)),
+  artifactDigest,
+  evidence: Schema.NullOr(EvidenceId),
+  switched: Schema.NullOr(Switch),
+  switchedAt: Schema.NullOr(SwitchTime),
+});

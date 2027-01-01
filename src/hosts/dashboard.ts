@@ -40,6 +40,7 @@ import { Comparison } from "./hosted-change.ts";
 import { ObservationView } from "./observation.ts";
 import { type OutcomeRelease, OutcomeView } from "./outcome-record.ts";
 import { previewWarnings, type ProjectConfig } from "./project-config.ts";
+import { ReleaseHistory } from "./release-history.ts";
 import { Recent, Receipt, Command } from "./release.ts";
 import type { RunnerStatus } from "./runner.ts";
 import { WatchQuery } from "./watch-events.ts";
@@ -66,7 +67,9 @@ function confirmAction(
         h.b(
           promote
             ? "Replace production with this verified build?"
-            : "Restore the previous release? This consumes the rollback target.",
+            : cmd.to === undefined
+              ? "Restore the previous release?"
+              : "Restore generation " + cmd.to + "?",
         ),
         h.dl(
           h.dt("Target artefact · SHA-256"),
@@ -167,6 +170,89 @@ function productionPanel(
       ),
     );
 }
+const utc = (time: number) =>
+  DateTime.make(time).pipe(
+    Option.map(DateTime.formatIso),
+    Option.getOrElse(() => ""),
+  );
+function switchSummary({
+  switched,
+}: (typeof ReleaseHistory.Type.releases)[number]) {
+  if (!switched) return "Not recorded";
+  return switched.action === "promote"
+    ? "Promoted by " + switched.by
+    : "Rolled back to generation " + switched.restored + " by " + switched.by;
+}
+function historyRow(
+  h: Tags,
+  r: (typeof ReleaseHistory.Type.releases)[number],
+  live: boolean,
+) {
+  const time = r.switchedAt === null ? "" : utc(r.switchedAt);
+  return h.article(
+    h.div
+      .class("row")
+      .children(
+        h.div(
+          h.b("Generation " + r.generation),
+          live ? h.small("live") : null,
+          h.p(h.bdi(switchSummary(r))),
+        ),
+        h.div(h.span("Change"), h.bdi(r.change?.changeId ?? "Not recorded")),
+        h.div(
+          h.span("Released · UTC"),
+          time
+            ? h.time
+                .attr("datetime", time)
+                .children(time.slice(0, 16).replace("T", " "))
+            : "Not recorded",
+        ),
+      ),
+    h.details
+      .class("receipt")
+      .children(
+        h.summary("Release details"),
+        h.dl(
+          h.dt("Artefact · SHA-256"),
+          h.dd(r.artifactDigest),
+          r.change
+            ? [
+                h.dt("Preview revision"),
+                h.dd(r.change.head),
+                h.dt("Verified by"),
+                h.dd(r.change.verifier),
+              ]
+            : null,
+          r.evidence ? [h.dt("Evidence"), h.dd(r.evidence)] : null,
+        ),
+      ),
+    r.rollback ? confirmAction(h, r.rollback, r.artifactDigest) : null,
+  );
+}
+function historyPanel(h: Tags, history: typeof ReleaseHistory.Type | null) {
+  const message = history
+    ? "Releases will appear here after the first promotion."
+    : "Release history is unavailable. Refresh to check again.";
+  return h.div
+    .class("list history")
+    .children(
+      h.aside(h.h2("Release history"), h.span("Newest first")),
+      history?.releases.length
+        ? history.releases.map((r) =>
+            historyRow(h, r, r.generation === history.generation),
+          )
+        : h.p.class("empty").children(message),
+      history && history.next !== null
+        ? h.p
+            .class("empty")
+            .children(
+              h.a
+                .attr("href", "/p/?before=" + history.next)
+                .children("Older releases"),
+            )
+        : null,
+    );
+}
 const guidance = {
   "already-current": "In production",
   "evidence-missing": "Awaiting evidence",
@@ -262,7 +348,7 @@ function previewRow(
   const label = review?.nextActions.includes("review-outcome")
     ? "Review outcome"
     : "Open preview";
-  const expiry = expiryIso(r);
+  const expiry = utc(r.expires);
   return h.article(
     h.div.class("row").children(
       h.div(
@@ -315,6 +401,7 @@ const Props = Schema.Union([
     sources: Source.pipe(Schema.NullOr, Schema.Array),
     canImport: Schema.Boolean,
     check: Schema.optionalKey(ObservationView),
+    history: ReleaseHistory.pipe(Schema.NullOr, Schema.optionalKey),
   }),
   SettingsProps,
   Schema.Struct({ outcome: OutcomeView }),
@@ -362,6 +449,7 @@ const Status = Html.component({
                     : "No active previews. Push to a watched branch, then refresh this page.",
                 ),
         ),
+      h.props.history === undefined ? null : historyPanel(h, h.props.history),
     );
   },
 });
@@ -382,12 +470,6 @@ function snapshotForm(
  <input type="hidden" name="repository" value="${escapeHtml(repository)}">
  <input type="hidden" name="root" value="${escapeHtml(root)}">
  <button class="secondary">${label}</button></form>`;
-}
-function expiryIso(r: typeof Receipt.Type) {
-  return DateTime.make(r.expires).pipe(
-    Option.map(DateTime.formatIso),
-    Option.getOrElse(() => ""),
-  );
 }
 function runnerPanel(r: typeof RunnerStatus.Type, time?: DateTime.Utc) {
   if (!r)
@@ -450,6 +532,7 @@ function page(
   );
 }
 type Imports = {
+  readonly history?: typeof ReleaseHistory.Type | null | undefined;
   readonly check?: typeof ObservationView.Type | undefined;
   readonly canImport: boolean;
   readonly changes?: boolean;
@@ -478,6 +561,7 @@ export const dashboard = Effect.fn("dashboard.render")(function* (
     check,
     showEnvironment,
     showOutcome,
+    history,
   }: Imports = {
     canImport: false,
     sources: new Map(),
@@ -497,6 +581,7 @@ export const dashboard = Effect.fn("dashboard.render")(function* (
     data,
     sources: origins,
     ...(check ? { check } : {}),
+    ...(history === undefined ? {} : { history }),
     canImport,
   });
   if (failures.length || !html)
@@ -765,7 +850,7 @@ export function importSuccess(
   receipt: typeof Receipt.Type,
   repository: typeof GithubRepository.Type,
 ) {
-  const expiry = expiryIso(receipt);
+  const expiry = utc(receipt.expires);
   return page(
     "Private preview ready",
     `<div class="result"><h1>Your private preview is ready</h1><p>Share the preview link with people who have access to previews on this Laranja site.</p>

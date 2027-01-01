@@ -60,6 +60,8 @@ form{margin-top:12px}form dl{margin:10px 0}button{border:none;background:#a53c06
 .add{margin:0 0 16px}.add summary{color:#8f390d;font-size:14px;font-weight:600;padding:10px 0}
 .add[open] summary{margin-bottom:6px}
 .row>*{min-width:0}
+.history{margin-top:20px}
+@media(min-width:681px){.history .row{grid-template-columns:2fr 1.2fr 1.25fr}}
 @media(max-width:680px){
   .production.list aside{padding:16px 16px 0}.live{gap:14px 22px}.live a{margin-left:auto}
   .review{margin-top:16px;gap:6px 14px}.list article{display:block}.list .action summary{display:block}
