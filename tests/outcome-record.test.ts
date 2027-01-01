@@ -3,8 +3,6 @@ import { expect, test } from "bun:test";
 import { Effect, Result, Schema } from "effect";
 
 import { sha } from "../src/hosts/build.ts";
-import { environmentBinding } from "../src/hosts/environment-binding.ts";
-import { releaseServingByHeader } from "../src/hosts/environment-contract.ts";
 import { outcomeRecords } from "../src/hosts/outcome-record.ts";
 import { readProjectRelease } from "../src/hosts/production-release.ts";
 import { isProjectCommand } from "../src/hosts/project-cli.ts";
@@ -29,7 +27,7 @@ import {
   studio,
   window,
 } from "./outcome-studio-fixture.ts";
-import { authorize, owner, sign, worker } from "./site-fixture.ts";
+import { authorize, owner, sign } from "./site-fixture.ts";
 
 const outcomeKeys = (values: ReadonlyMap<string, string>) =>
   Array.from(values.keys()).filter((key) => key.startsWith("outcomes/"));
@@ -478,81 +476,42 @@ test("refuses an observation window that already closed when the release went li
   expect(outcomeKeys(values)).toHaveLength(0);
 });
 
-test("requires release timing from the active authority and keeps the coordinator header private", async () => {
-  const { env, promote, session, values } = studio();
+test("requires release timing from the stored release and keeps it out of the public status", async () => {
+  const { env, promote, session, send } = studio();
   const { release } = await promote(draft, 0);
-  const pilot = await Effect.runPromise(
-    readProjectRelease(env.STORE, undefined),
-  );
-  if (pilot.servingBy === undefined) throw new Error("Missing pilot timing");
-  expect(pilot.servingBy).toBeLessThan(window.start);
-  const request = new Request("https://example.com/p/changes", {
-    headers: { "Cf-Access-Jwt-Assertion": owner },
-  });
-  let timing = "invalid";
-  const configured = {
-    ...env,
-    ENVIRONMENT_SCOPE: `${scope.organizationId}/${scope.projectId}/production`,
-    ENVIRONMENTS: {
-      getByName: () => ({
-        fetch: async () =>
-          Response.json(pilot.state, {
-            headers: { [releaseServingByHeader]: timing },
-          }),
-      }),
-    },
-  };
-  const connected = await Effect.runPromise(
-    environmentBinding(configured, request),
-  );
-  const outcomes = await session(
-    owner,
-    readProjectRelease(env.STORE, connected),
-  );
-  await expect(
-    Effect.runPromise(
-      outcomes.record({
-        ...release,
-        observedAt: window.end,
-        valueBasisPoints: 5_750,
-      }),
-    ),
-  ).rejects.toMatchObject({ reason: "unproven-window" });
-  expect(outcomeKeys(values)).toHaveLength(0);
-  timing = String(pilot.servingBy);
+  const stored = await Effect.runPromise(readProjectRelease(env.STORE));
+  if (stored.servingBy === undefined) throw new Error("Missing release timing");
+  expect(stored.servingBy).toBeLessThan(window.start);
   const saved = await Effect.runPromise(
-    outcomes.record({
+    (await session()).record({
       ...release,
       observedAt: window.end,
       valueBasisPoints: 5_750,
     }),
   );
-  expect(saved.servingBy).toBe(pilot.servingBy);
-  const body = JSON.stringify({ action: "status" });
-  const response = await worker.fetch(
-    new Request("https://example.com/_release", {
-      method: "POST",
-      headers: {
-        "Cf-Access-Jwt-Assertion": owner,
-        "Content-Length": String(body.length),
-        "X-Laranja-Command": "1",
-      },
-      body,
-    }),
-    configured,
-  );
-  expect(response.status).toBe(200);
-  expect(response.headers.has(releaseServingByHeader)).toBe(false);
+  expect(saved.servingBy).toBe(stored.servingBy);
+  const status = await send({ action: "status" });
+  expect(status.status).toBe(200);
+  expect(await status.json()).toEqual(Schema.encodeSync(State)(stored.state));
   const missingStamp = studio(null);
   const missingRelease = await missingStamp.promote(draft, 0);
-  expect(
-    await Effect.runPromise(
-      (await missingStamp.session()).get(missingRelease.release),
+  const unstamped = await missingStamp.session();
+  await expect(
+    Effect.runPromise(
+      unstamped.record({
+        ...missingRelease.release,
+        observedAt: window.end,
+        valueBasisPoints: 5_750,
+      }),
     ),
+  ).rejects.toMatchObject({ reason: "unproven-window" });
+  expect(
+    await Effect.runPromise(unstamped.get(missingRelease.release)),
   ).toMatchObject({
     assessment: { status: "unknown" },
     measurement: null,
   });
+  expect(outcomeKeys(missingStamp.values)).toHaveLength(0);
 });
 
 test("withdrawal of production access during a record read blocks its delivery and replay", async () => {
@@ -567,7 +526,7 @@ test("withdrawal of production access during a record read blocks its delivery a
     Effect.suspend(() =>
       withdrawn
         ? Effect.fail(new Response(null, { status: 403 }))
-        : readProjectRelease(env.STORE, undefined),
+        : readProjectRelease(env.STORE),
     ),
   );
   const original = env.STORE.get.bind(env.STORE);
@@ -596,7 +555,7 @@ test("replays a winning measurement if the concurrent retry sees rollback", asyn
   const paused = await session(
     owner,
     Effect.suspend(() => {
-      const read = readProjectRelease(env.STORE, undefined);
+      const read = readProjectRelease(env.STORE);
       if (++reads !== 2) return read;
       entered.resolve();
       return Effect.promise(() => resume.promise).pipe(Effect.andThen(read));
@@ -625,7 +584,7 @@ test("preserves authentication service unavailability", async () => {
     env.STORE,
     initial,
     Effect.fail(new Response(null, { status: 503 })),
-    () => readProjectRelease(env.STORE, undefined),
+    () => readProjectRelease(env.STORE),
   );
   await expect(Effect.runPromise(outcomes.get({}))).rejects.toMatchObject({
     reason: "unavailable",
@@ -666,9 +625,7 @@ test("uses the final serving time for an unfinished window with no measurement",
     },
     0,
   );
-  const snapshot = await Effect.runPromise(
-    readProjectRelease(env.STORE, undefined),
-  );
+  const snapshot = await Effect.runPromise(readProjectRelease(env.STORE));
   let first = true;
   const outcomes = await session(
     owner,

@@ -1,7 +1,7 @@
 import { Clock, Effect, Option, Schema } from "effect";
 
-import { Timestamp } from "../src/hosts/diagnostic-contract.ts";
 import { CliDigest } from "../src/hosts/runner.ts";
+import { Timestamp } from "./diagnostic-contract.ts";
 import { ExpiryWatch, Retest } from "./monitor-expiry.ts";
 import { heartbeatAt, lifetimeMs } from "./monitor-routes.ts";
 

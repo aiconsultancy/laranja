@@ -1,10 +1,16 @@
 import { Effect, Schema } from "effect";
 
 import { initialState, State } from "../release/index.ts";
-import type { ConnectedEnvironment } from "./environment-binding.ts";
-import { ReleaseServingTime } from "./environment-contract.ts";
 import { error, get } from "./preview-receipt.ts";
 import type { Store } from "./store.ts";
+
+export const ReleaseServingTime = Schema.Int.check(
+  Schema.isBetween({ minimum: 1, maximum: 8_640_000_000_000_000 }),
+).pipe(Schema.brand("ReleaseServingTime"));
+export interface ProductionRelease {
+  readonly state: typeof State.Type;
+  readonly servingBy?: typeof ReleaseServingTime.Type;
+}
 
 const decodeState = Schema.decodeEffect(Schema.fromJsonString(State), {
   onExcessProperty: "error",
@@ -44,9 +50,7 @@ export const readPilotRelease = Effect.fn("gateway.state")(function* (
 });
 export const readProjectRelease = (
   store: Store,
-  environment: ConnectedEnvironment,
-) =>
-  environment?.status ??
+): Effect.Effect<ProductionRelease, Response> =>
   readPilotRelease(store).pipe(
     Effect.mapError((e) => (e instanceof Response ? e : error(503))),
   );

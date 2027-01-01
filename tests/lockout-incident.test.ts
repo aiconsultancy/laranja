@@ -92,7 +92,7 @@ const evidence = Effect.gen(function* () {
   } satisfies LockoutIncidentEvidence;
 });
 
-test("keeps one redacted incident and requires coordinator reconciliation after recovery", () =>
+test("keeps one redacted incident open until recovery is verified", () =>
   Effect.gen(function* () {
     const original = yield* evidence;
     const before = yield* projectLockoutIncident(original);
@@ -131,7 +131,7 @@ test("keeps one redacted incident and requires coordinator reconciliation after 
         receipt: expectedReceipt,
         probe: recovery.probe,
       },
-      nextAction: "reconcile-coordinator",
+      nextAction: "close-incident",
     });
     const serialized = yield* Schema.encodeEffect(
       Schema.fromJsonString(Schema.Unknown),

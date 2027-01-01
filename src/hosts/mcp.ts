@@ -1,15 +1,6 @@
-import { Effect, Option, Result, Schema } from "effect";
+import { Effect, Result, Schema, Stream } from "effect";
 
 import { EventPage, EventQuery, readEvents } from "./change-events.ts";
-import { recoveryRefusal } from "./environment-contract.ts";
-import {
-  Empty,
-  Message,
-  RequestBody,
-  parseRecoveryFrame,
-  version,
-} from "./environment-protocol.ts";
-import { checkedInput, requestBody, readBytes } from "./gateway-input.ts";
 import { ImportPreviewInput } from "./github-site.ts";
 import { Handover } from "./handover.ts";
 import {
@@ -26,15 +17,15 @@ import {
   type ApplicationRelease,
 } from "./mcp-release.ts";
 import {
-  atDispatch,
   operations,
   projectCall,
-  environmentTool,
   ProjectCall,
   type ProjectSession,
 } from "./project-operations.ts";
 import { previewList, type Receipt, type Recent } from "./release.ts";
 import { UpdateId, type RunnerStatus } from "./runner.ts";
+
+const version = "2025-11-25";
 const headers = {
   "Cache-Control": "no-store",
   "X-Content-Type-Options": "nosniff",
@@ -207,24 +198,26 @@ function validate(request: Request, origin: string) {
   return undefined;
 }
 const readBody = Effect.fn("mcp.body")(function* (
-  request: Request,
-  closeRecovery?: () => void,
+  body: ReadableStream<Uint8Array> | null,
 ) {
-  const body = requestBody(request, closeRecovery);
   if (!body) return yield* Effect.fail(reject(400));
-  const bytes = yield* readBytes(
-    body,
-    16384,
-    closeRecovery,
-    () => reject(400),
-    () => reject(413),
+  const bytes = new Uint8Array(16384);
+  let used = 0;
+  yield* Stream.runForEach(
+    Stream.fromReadableStream({
+      evaluate: () => body,
+      onError: () => reject(400),
+    }),
+    (chunk) => {
+      if (chunk.length > bytes.length - used) return Effect.fail(reject(413));
+      bytes.set(chunk, used);
+      used += chunk.length;
+      return Effect.void;
+    },
   );
   return yield* Effect.try({
     try: () =>
-      new TextDecoder("utf-8", {
-        fatal: true,
-        ignoreBOM: closeRecovery !== undefined,
-      }).decode(bytes),
+      new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, used)),
     catch: () => reject(400),
   });
 });
@@ -343,14 +336,9 @@ const dispatchImport = Effect.fn("mcp.importPreview")(function* (
   }
   return yield* structured(previewList([imported.success], endpoint));
 });
-// Recovery must never fall through to a runner, preview or release handler.
-const projectOnly = (project: ProjectSession | undefined) =>
-  project?.environment?.recovery === true;
-function isProjectCall(project: ProjectSession, params: unknown) {
-  if (projectOnly(project)) return true;
+function isProjectCall(params: unknown) {
   return (
     Schema.is(ProjectCall)(params) &&
-    (params.name !== "get_pipeline" || !!project.pipeline) &&
     operations.some((op) => op.name === params.name)
   );
 }
@@ -360,23 +348,21 @@ const dispatchProject = Effect.fn("mcp.project")(function* (
 ) {
   const result = yield* Effect.result(projectCall(project, params));
   if (Result.isSuccess(result)) return yield* structured(result.success);
-  const refusal = (code: number, message: string) =>
-    toolError(code, projectOnly(project) ? recoveryRefusal : message);
   switch (result.failure.status) {
     case 400:
-      return refusal(invalidTool.error.code, invalidTool.error.message);
+      return invalidTool;
     case 401:
     case 403:
-      return refusal(-32003, "Access denied");
+      return toolError(-32003, "Access denied");
     case 404:
-      return refusal(-32004, "Project or Change unavailable");
+      return toolError(-32004, "Project or Change unavailable");
     case 409:
-      return refusal(
+      return toolError(
         -32009,
         "Stale input. Read the current project state and review before retrying.",
       );
     default:
-      return refusal(
+      return toolError(
         -32603,
         "Project operation unavailable. Recheck state before retrying.",
       );
@@ -397,22 +383,11 @@ const dispatchRunner = Effect.fn("mcp.runner")(function* (
     return toolError(-32603, "Check runner_status before retrying");
   return yield* structured({ runner: row.value });
 });
-function decodeTool(params: unknown) {
-  const strict = { onExcessProperty: "error" } as const;
-  const hosted = Schema.decodeUnknownOption(changeToolCall)(params, strict);
-  if (hosted._tag === "Some")
-    return { kind: "change", value: hosted.value } as const;
-  const parsed = Schema.decodeUnknownOption(toolCall)(params, strict);
-  if (parsed._tag === "Some")
-    return { kind: "gateway", value: parsed.value } as const;
-  return undefined;
-}
 const dispatch = Effect.fn("mcp.tool")(function* <E, F>(
   params: unknown,
   endpoint: URL,
   {
     active,
-    local,
     runner,
     publish,
     handover,
@@ -420,7 +395,6 @@ const dispatch = Effect.fn("mcp.tool")(function* <E, F>(
     release,
     project,
   }: {
-    local: (() => boolean) | undefined;
     active: Effect.Effect<typeof Recent.Type, E>;
     runner: Runner | undefined;
     publish: Publisher | undefined;
@@ -430,144 +404,87 @@ const dispatch = Effect.fn("mcp.tool")(function* <E, F>(
     release: ApplicationRelease | undefined;
   },
 ) {
-  if (project && isProjectCall(project, params))
+  if (project && isProjectCall(params))
     return yield* dispatchProject(project, params);
-  const parsed = decodeTool(params);
-  if (!parsed) return invalidTool;
-  const run = Effect.fnUntraced(function* () {
-    if (parsed.kind === "change")
-      return yield* dispatchChange(parsed.value, change);
-    const op = parsed.value;
-    switch (op.name) {
-      case "promote_preview":
-      case "rollback_release": {
-        const result = yield* Effect.result(dispatchRelease(op, release));
-        if (Result.isFailure(result)) return { error: result.failure };
-        return yield* structured(result.success);
-      }
-      case "release_handover":
-        return yield* readHandover(handover);
-      case "import_preview":
-        return yield* dispatchImport(op.arguments, endpoint, publish);
-      case "runner_status":
-      case "request_runner_update":
-        return yield* dispatchRunner(runner, op);
-      case "list_previews": {
-        const rows = yield* Effect.option(active);
-        if (rows._tag === "None")
-          return toolError(-32603, "Preview records unavailable");
-        return yield* structured(previewList(rows.value, endpoint));
-      }
-    }
+  const hosted = Schema.decodeUnknownOption(changeToolCall)(params, {
+    onExcessProperty: "error",
   });
-  return yield* atDispatch(local, run, () =>
-    Effect.succeed(toolError(-32003, "Access denied")),
-  );
+  if (hosted._tag === "Some")
+    return yield* dispatchChange(hosted.value, change);
+  const parsed = Schema.decodeUnknownOption(toolCall)(params, {
+    onExcessProperty: "error",
+  });
+  if (parsed._tag === "None") return invalidTool;
+  const op = parsed.value;
+  switch (op.name) {
+    case "promote_preview":
+    case "rollback_release": {
+      const result = yield* Effect.result(dispatchRelease(op, release));
+      if (Result.isFailure(result)) return { error: result.failure };
+      return yield* structured(result.success);
+    }
+    case "release_handover":
+      return yield* readHandover(handover);
+    case "import_preview":
+      return yield* dispatchImport(op.arguments, endpoint, publish);
+    case "runner_status":
+    case "request_runner_update":
+      return yield* dispatchRunner(runner, op);
+    case "list_previews": {
+      const rows = yield* Effect.option(active);
+      if (rows._tag === "None")
+        return toolError(-32603, "Preview records unavailable");
+      return yield* structured(previewList(rows.value, endpoint));
+    }
+  }
 });
-
-type SessionCheck = (stage?: "discovery") => boolean;
-const finishDiscovery = (response: Response, current?: SessionCheck) =>
-  current && !current("discovery") ? reject(403) : response;
-
-const projectTools = (project: ProjectSession | undefined) =>
-  project
-    ? operations
-        .filter((op) => op.allowed(project))
-        .map((op) => environmentTool(op.tool, projectOnly(project)))
-    : [];
-function recoveryFrame(input: unknown) {
-  const strict = { onExcessProperty: "error" } as const;
-  const frame = Schema.decodeUnknownOption(Message)(input, strict);
-  if (frame._tag === "None") return frame;
-  const { method, params, id } = frame.value;
-  if (id === undefined)
-    return method === "notifications/initialized" &&
-      (params === undefined || Schema.is(Empty)(params))
-      ? frame
-      : Option.none();
-  // Tool calls are decoded separately by the shared project dispatcher.
-  if (method === "tools/call") return frame;
-  const command = Schema.decodeUnknownOption(RequestBody)(
-    { method, ...(params !== undefined && { params }) },
-    strict,
-  );
-  return Option.isSome(command) ? frame : Option.none();
-}
-
-const parseMessage = Effect.fnUntraced(function* (
-  request: Request,
-  project: ProjectSession | undefined,
-  reply: (value: object) => Effect.Effect<Response, Response>,
-  local: SessionCheck | undefined,
-) {
-  const body = yield* checkedInput(
-    request,
-    local,
-    readBody(request, project?.environment?.closeRecovery),
-  );
-  const decoded = projectOnly(project)
-    ? parseRecoveryFrame(body)
-    : Schema.decodeOption(Schema.fromJsonString(Schema.Unknown))(body);
-  if (decoded._tag === "None")
-    return yield* reply({
-      jsonrpc: "2.0",
-      id: null,
-      error: { code: -32700, message: "Parse error" },
-    });
-  const parsed = projectOnly(project)
-    ? recoveryFrame(decoded.value)
-    : Schema.decodeUnknownOption(message)(decoded.value);
-  if (parsed._tag === "None")
-    return yield* reply({
-      jsonrpc: "2.0",
-      id: null,
-      error: { code: -32600, message: "Invalid request" },
-    });
-  return parsed.value;
-});
-
 export const mcp = Effect.fn("gateway.mcp")(function* <E, F>(
   request: Request,
   active: Effect.Effect<typeof Recent.Type, E>,
   runner?: Runner,
   publish?: Publisher,
-  ...[handover, change, release, project, local]: [
+  ...[handover, change, release, project]: [
     handover?: Effect.Effect<typeof Handover.Type, F>,
     change?: ChangeCall,
     release?: ApplicationRelease,
     project?: ProjectSession,
-    local?: SessionCheck | undefined,
   ]
 ) {
   const endpoint = new URL(request.url);
   const rejection = validate(request, endpoint.origin);
   if (rejection) return rejection;
-  const reply = (value: object) => {
-    const response = Response.json(value, { headers });
-    // The local recovery gateway must stop sibling readers on protocol and
-    // tool errors even though JSON-RPC transports these in a 200 response.
-    return projectOnly(project) && "error" in value
-      ? Effect.fail(response)
-      : Effect.succeed(response);
-  };
-  const parsed = yield* parseMessage(request, project, reply, local);
-  if (parsed instanceof Response) return parsed;
-  const { id, method, params } = parsed;
+  const body = yield* readBody(request.body);
+  const reply = (value: unknown) => Response.json(value, { headers });
+  const decoded = Schema.decodeOption(Schema.fromJsonString(Schema.Unknown))(
+    body,
+  );
+  if (decoded._tag === "None")
+    return reply({
+      jsonrpc: "2.0",
+      id: null,
+      error: { code: -32700, message: "Parse error" },
+    });
+  const parsed = Schema.decodeUnknownOption(message)(decoded.value);
+  if (parsed._tag === "None")
+    return reply({
+      jsonrpc: "2.0",
+      id: null,
+      error: { code: -32600, message: "Invalid request" },
+    });
+  const { id, method, params } = parsed.value;
   if (id === undefined) return reject(202);
   const result = (result: unknown) => reply({ jsonrpc: "2.0", id, result });
   switch (method) {
     case "initialize":
-      return yield* result({
+      return result({
         protocolVersion: version,
         capabilities: { tools: {} },
         serverInfo: { name: "laranja", version: "0.1.0" },
       });
     case "ping":
-      return yield* result({});
-    case "tools/list": {
-      const tools = projectTools(project);
-      if (projectOnly(project)) return yield* result({ tools });
-      const discovery = yield* result({
+      return result({});
+    case "tools/list":
+      return result({
         tools: [
           tool,
           ...(runner ? runnerTools : []),
@@ -575,18 +492,19 @@ export const mcp = Effect.fn("gateway.mcp")(function* <E, F>(
           ...(handover ? [handoverTool] : []),
           ...(change ? changeTools : []),
           ...(release ? releaseTools(release) : []),
-          ...tools,
+          ...(project
+            ? operations
+                .filter((op) => op.allowed(project))
+                .map((op) => op.tool)
+            : []),
         ],
       });
-      return finishDiscovery(discovery, local);
-    }
     case "tools/call":
-      return yield* reply({
+      return reply({
         jsonrpc: "2.0",
         id,
         ...(yield* dispatch(params, endpoint, {
           active,
-          local,
           runner,
           publish,
           handover,
@@ -596,25 +514,10 @@ export const mcp = Effect.fn("gateway.mcp")(function* <E, F>(
         })),
       });
     default:
-      return yield* reply({
+      return reply({
         jsonrpc: "2.0",
         id,
         ...toolError(-32601, "Method not found"),
       });
   }
 });
-
-// Supply only the recovery project. No preview, runner or release providers.
-export function recoveryMcp(request: Request, project: ProjectSession) {
-  if (!projectOnly(project)) return Effect.fail(reject(403));
-  return mcp(
-    request,
-    Effect.succeed([]),
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    project,
-  );
-}

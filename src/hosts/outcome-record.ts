@@ -12,11 +12,11 @@ import {
 } from "../release/index.ts";
 import type { verifier } from "./access.ts";
 import { releasedProposal } from "./change-coordinator.ts";
+import { hash } from "./import-site.ts";
 import {
   type ProductionRelease,
   ReleaseServingTime,
-} from "./environment-contract.ts";
-import { hash } from "./import-site.ts";
+} from "./production-release.ts";
 import { readEvidence } from "./release-evidence.ts";
 import type { Store } from "./store.ts";
 

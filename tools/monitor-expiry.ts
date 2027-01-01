@@ -1,7 +1,7 @@
 import { Clock, Effect, Option, Schema } from "effect";
 
-import { Timestamp } from "../src/hosts/diagnostic-contract.ts";
 import { Principal } from "../src/release/index.ts";
+import { Timestamp } from "./diagnostic-contract.ts";
 import { heartbeatAt, lifetimeMs, Watch } from "./monitor-routes.ts";
 
 // Private operator records. A slot identifies one monitored dependency

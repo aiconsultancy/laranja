@@ -1,17 +1,11 @@
+import { lstatSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 import { Clock, Config, Effect, Schema, Schedule } from "effect";
 
 import { PlanError } from "../preview-plan/index.ts";
 import { publish, read, sha } from "./build.ts";
-import {
-  archivePair,
-  Bucket,
-  gatewayControl,
-  updateCloud,
-  updateTransport,
-} from "./cloud.ts";
-import { ProductionEnvironment } from "./environment-scope.ts";
+import { archivePair, Bucket, updateCloud, updateTransport } from "./cloud.ts";
 import {
   checkSwitch,
   deploymentHistory,
@@ -22,7 +16,6 @@ import {
 } from "./gateway-update-history.ts";
 import { gatewayVersionBinding, Version } from "./gateway-version.ts";
 import { remoteHead } from "./git.ts";
-import { GatewayPreflight } from "./platform-evidence.ts";
 import {
   approval,
   Deployment,
@@ -31,7 +24,6 @@ import {
   matches,
   observedSwitch,
 } from "./platform-receipts.ts";
-import { checkRecoveryDirectory } from "./recovery-pair.ts";
 import { loadPair } from "./self-build.ts";
 import { Lease, singleRunner } from "./successor.ts";
 
@@ -55,26 +47,6 @@ const VersionMetadataBinding = Schema.Struct({
   type: Schema.Literal("version_metadata"),
 });
 const githubImportBinding = "GITHUB_IMPORT_TOKEN";
-const namespace = "ENVIRONMENTS";
-const scope = "ENVIRONMENT_SCOPE";
-const coordinatorNames = [namespace, scope];
-const coordinatorBinding = Schema.Union([
-  Schema.Struct({
-    name: Schema.Literal(namespace),
-    type: Schema.Literal("durable_object_namespace"),
-    class_name: Schema.Literal("TrustedHost"),
-    script_name: Schema.NonEmptyString,
-    namespace_id: Schema.optionalKey(Schema.NonEmptyString),
-    dispatch_namespace: Schema.optionalKey(Schema.NonEmptyString),
-    environment: Schema.optionalKey(Schema.NonEmptyString),
-  }),
-  Schema.Struct({
-    name: Schema.Literal(scope),
-    type: Schema.Literal("plain_text"),
-    text: ProductionEnvironment,
-  }),
-]);
-const isCoordinator = Schema.is(coordinatorBinding);
 const bindings = Schema.Array(
   Schema.Union([
     Schema.Struct({
@@ -87,7 +59,6 @@ const bindings = Schema.Array(
       bucket_name: Bucket,
     }),
     VersionMetadataBinding,
-    coordinatorBinding,
   ]),
 ).check(
   Schema.makeFilter((entries) => {
@@ -95,8 +66,7 @@ const bindings = Schema.Array(
     return (
       names.size === entries.length &&
       names.has("STORE") &&
-      names.has("ACCESS_POLICY") &&
-      names.has(namespace) === names.has(scope)
+      names.has("ACCESS_POLICY")
     );
   }),
 );
@@ -135,27 +105,10 @@ export const preservesImportBinding = (
   previous: GatewayBundle,
   candidate: GatewayBundle,
 ) => hasImportBinding(previous) === hasImportBinding(candidate);
-const coordinatorBindings = (bundle: GatewayBundle) =>
-  bundle.bindings
-    .filter(isCoordinator)
-    .sort((a, b) => a.name.localeCompare(b.name));
-const sameCoordinator = Schema.toEquivalence(Schema.Array(coordinatorBinding));
-export const preservesGatewayBindings = (
-  previous: GatewayBundle,
-  candidate: GatewayBundle,
-) =>
-  preservesImportBinding(previous, candidate) &&
-  sameCoordinator(
-    coordinatorBindings(previous),
-    coordinatorBindings(candidate),
-  );
 
 export function gatewayUploadBindings(previous: GatewayBundle) {
   const inherited = ["STORE", "ACCESS_POLICY"];
   if (hasImportBinding(previous)) inherited.push(githubImportBinding);
-  for (const name of coordinatorNames)
-    if (previous.bindings.some((entry) => entry.name === name))
-      inherited.push(name);
   return [
     ...inherited.map((name) => ({
       name,
@@ -268,7 +221,7 @@ const stage = Effect.fn("update.stage")(function* (root: string) {
   const candidate = yield* version(next);
   if (
     candidate.bucket !== old.bucket ||
-    !preservesGatewayBindings(old.bundle, candidate.bundle) ||
+    !preservesImportBinding(old.bundle, candidate.bundle) ||
     !Schema.is(StagedGatewayBundle)(candidate.bundle) ||
     candidate.digest !== lease.digest ||
     !checkSwitch((yield* historyOf()).active, previous, next, undefined)
@@ -332,34 +285,6 @@ const switchTraffic = Effect.fn("update.switch")(function* (
     action: rollback ? "rolled-back" : "promoted",
   });
 });
-const samePreflight = Schema.toEquivalence(GatewayPreflight);
-
-// A coordinated promotion needs a person or service with direct production
-// Admin. The Access client sends only that identity's credentials. The
-// provider client keeps its bearer token.
-export const gatewayPreflight = Effect.fn("update.preflight")(function* (
-  installed: GatewayBundle,
-  digest: typeof approval.Type,
-) {
-  if (!installed.bindings.some(isCoordinator)) return;
-  const binding = installed.bindings.find((entry) => entry.name === scope);
-  if (!binding) return yield* fail();
-  const expected = GatewayPreflight.make({
-    kind: "gateway",
-    approval: digest,
-    origin: yield* Config.schema(
-      GatewayPreflight.fields.origin,
-      "LARANJA_ORIGIN",
-    ),
-    scope: binding.text,
-  });
-  const body = yield* Schema.encodeEffect(
-    Schema.fromJsonString(GatewayPreflight),
-  )(expected);
-  const reply = yield* gatewayControl("/p/platform", GatewayPreflight, body);
-  if (!samePreflight(expected, reply)) return yield* fail();
-}, Effect.mapError(fail));
-
 const approvedSite = Effect.fn("update.approvedSite")(function* (
   root: string,
   digest: typeof approval.Type,
@@ -386,12 +311,27 @@ const approvedSite = Effect.fn("update.approvedSite")(function* (
     promoted.bucket !== plan.bucket ||
     retained.digest !== plan.recoveryDigest ||
     !matches(plan, promoted.digest, site.api.id) ||
-    !preservesGatewayBindings(retained.bundle, promoted.bundle)
+    !preservesImportBinding(retained.bundle, promoted.bundle)
   )
     return yield* fail();
-  return { plan, site, retained, promoted };
+  return { plan, site, promoted };
 });
 
+const checkRecoveryDirectory = Effect.fn("update.recoveryDirectory")(function* (
+  dir: string,
+) {
+  const root = resolve(dir);
+  const isPrivate = yield* local(() => {
+    const stat = lstatSync(root);
+    return (
+      stat.isDirectory() &&
+      stat.uid === process.getuid?.() &&
+      (stat.mode & 0o7777) === 0o700
+    );
+  });
+  if (!isPrivate) return yield* fail();
+  return root;
+});
 const reconcileRollback = Effect.fn("update.reconcileRollback")(function* (
   root: string,
   digest: typeof approval.Type,
@@ -422,7 +362,7 @@ const change = Effect.fn("update.change")(function* (
   digest: typeof approval.Type,
   rollback: typeof generation.Type | undefined,
 ) {
-  const { plan, site, retained, promoted } = yield* approvedSite(root, digest);
+  const { plan, site, promoted } = yield* approvedSite(root, digest);
   if (!rollback) {
     const { lease } = plan;
     if (
@@ -430,7 +370,6 @@ const change = Effect.fn("update.change")(function* (
     )
       return yield* fail();
     yield* fresh(lease);
-    yield* gatewayPreflight(retained.bundle, digest);
   }
   return yield* switchTraffic(site, plan, digest, rollback);
 });

@@ -7,7 +7,6 @@ import { Origin } from "../src/hosts/release-origin.ts";
 import { Build } from "../src/preview-plan/index.ts";
 import { Principal } from "../src/release/index.ts";
 
-// Shared by the independent probe and the isolated coordinator rehearsal.
 const Owner = Principal.check(
   Schema.makeFilter((id) => id.startsWith("user:")),
 );

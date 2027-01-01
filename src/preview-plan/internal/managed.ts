@@ -195,28 +195,6 @@ const input = Schema.Struct({
 });
 const mismatch = () => PlanError.make({ phase: "mismatch" });
 
-// The local reader can check an already decoded selection without reading
-// the private test journal or starting a planning operation.
-export function managedSelection(
-  discovery: typeof DetectedPlan.Type,
-  catalog: typeof ManagedCatalog.Type,
-  choices: typeof ManagedChoices.Type | undefined,
-) {
-  const { root, head } = catalog;
-  const rows = discovery.services.filter((row) => row.root === root);
-  const [row] = rows;
-  const selected: typeof ManagedChoices.Type = choices ?? { root, head };
-  if (
-    !row ||
-    rows.length !== 1 ||
-    discovery.head !== head ||
-    !allowed(catalog, selected)
-  )
-    return;
-
-  return recipe(row, catalog, selected);
-}
-
 /** The host supplies current service policy independently of discovery and
  * requested overrides. No command bodies, execution or release decisions. */
 export const planManaged = Effect.fn("preview-plan.managed")(function* (
@@ -234,9 +212,19 @@ export const planManaged = Effect.fn("preview-plan.managed")(function* (
     },
     { onExcessProperty: "error" },
   ).pipe(Effect.mapError(() => PlanError.make({ phase: "arguments" })));
-  const selection = managedSelection(discovery, catalog, choices);
-  if (!selection) return yield* mismatch();
-  return selection;
+  const { root, head } = catalog;
+  const rows = discovery.services.filter((row) => row.root === root);
+  const [row] = rows;
+  const selected: typeof ManagedChoices.Type = choices ?? { root, head };
+  if (
+    !row ||
+    rows.length !== 1 ||
+    discovery.head !== head ||
+    !allowed(catalog, selected)
+  )
+    return yield* mismatch();
+
+  return recipe(row, catalog, selected);
 });
 
 function discoveryHold(

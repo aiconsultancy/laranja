@@ -49,6 +49,33 @@ test("persistent snapshots, racing promotions and one-step rollback", async () =
   expect(await (await call("/")).text()).toBe("first");
   expect((await send({ action: "rollback", generation: 3 })).status).toBe(409);
 });
+test("production files and an absent stylesheet identify the serving release, previews never do", async () => {
+  const { verified, call, send } = fixture();
+  const styled = await verified("welcome", 0, "body {}");
+  expect((await send(styled.promote)).status).toBe(200);
+  const check = async (
+    rows: readonly (readonly [string, number, string | null])[],
+  ) => {
+    for (const [path, status, generation] of rows) {
+      const response = await call(path);
+      expect(response.status).toBe(status);
+      expect(response.headers.get("X-Laranja-Generation")).toBe(generation);
+    }
+  };
+  await check([
+    ["/", 200, "1"],
+    ["/styles.css", 200, "1"],
+  ]);
+  const plain = await verified("intro", 1);
+  expect((await send(plain.promote)).status).toBe(200);
+  await check([
+    ["/", 200, "2"],
+    ["/styles.css", 404, "2"],
+    ["/p/" + styled.key + "/", 200, null],
+    ["/p/" + styled.key + "/styles.css", 200, null],
+    ["/p/" + plain.key + "/styles.css", 404, null],
+  ]);
+});
 test("rollback leaves the current release intact if previous bytes are missing", async () => {
   const { verified, send, values, call } = fixture();
   const first = await verified("first", 0);

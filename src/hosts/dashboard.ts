@@ -21,19 +21,6 @@ import {
   settingsStyle,
 } from "./dashboard-settings.ts";
 import { style } from "./dashboard-style.ts";
-import {
-  EnvironmentRead,
-  EnvironmentView,
-  HeldGateway,
-  recoveryRefusal,
-  type EnvironmentSession,
-} from "./environment-contract.ts";
-import {
-  environmentContent,
-  environmentStyle,
-  visitEnvironment,
-} from "./environment-page.ts";
-import { releaseUnread } from "./gateway-input.ts";
 import { GithubRepository } from "./github-site.ts";
 import { Handover } from "./handover.ts";
 import { Comparison } from "./hosted-change.ts";
@@ -318,7 +305,6 @@ const Props = Schema.Union([
   }),
   SettingsProps,
   Schema.Struct({ outcome: OutcomeView }),
-  Schema.Struct({ environment: EnvironmentRead }),
   Schema.Struct({
     view: Comparison,
     context: Schema.optionalKey(ReviewContext),
@@ -335,8 +321,6 @@ const Status = Html.component({
   init: () => null,
   update: ($) => $.model,
   view: (h) => {
-    if ("environment" in h.props)
-      return environmentContent(h, h.props.environment);
     if ("config" in h.props) return settingsContent(h, h.props);
     if ("outcome" in h.props) return outcomeContent(h, h.props.outcome);
     if ("view" in h.props)
@@ -453,7 +437,6 @@ type Imports = {
   readonly check?: typeof ObservationView.Type | undefined;
   readonly canImport: boolean;
   readonly changes?: boolean;
-  readonly showEnvironment?: boolean;
   readonly showOutcome?: boolean;
   readonly sources: ReadonlyMap<
     typeof Receipt.Type,
@@ -471,14 +454,7 @@ export const dashboard = Effect.fn("dashboard.render")(function* (
   data: typeof Workspace.Type,
   runner?: typeof RunnerStatus.Type,
   time?: DateTime.Utc,
-  {
-    canImport,
-    changes,
-    sources,
-    check,
-    showEnvironment,
-    showOutcome,
-  }: Imports = {
+  { canImport, changes, sources, check, showOutcome }: Imports = {
     canImport: false,
     sources: new Map(),
   },
@@ -509,7 +485,7 @@ export const dashboard = Effect.fn("dashboard.render")(function* (
     ? `<details class="add"><summary>Connect repository</summary>${connectPanel()}</details>`
     : connectPanel();
   const refresh = '<a href="/p/">Refresh ↻</a>';
-  const links = `<div class="links">${showEnvironment ? '<a href="/p/environment">Production release</a>' : ""}${showOutcome ? `<a href="${outcomePath}">Production outcome</a>` : ""}${refresh}</div>`;
+  const links = `<div class="links">${showOutcome ? `<a href="${outcomePath}">Production outcome</a>` : ""}${refresh}</div>`;
   return page(
     "Change previews",
     `<section${showOutcome ? ' class="outcome-navigation"' : ""}><div><h1>Change previews</h1><p>Open private previews and review the exact revision.</p></div>${links}</section>
@@ -580,66 +556,6 @@ export const outcomePage = Effect.fn("dashboard.outcome")(function* (
         200,
         outcome.canRecord || outcome.canAccept,
         outcomeStyle,
-      );
-});
-
-function environmentError(status: number, session: EnvironmentSession) {
-  if (session.recovery) {
-    session.closeRecovery?.();
-    return page(
-      "Gateway recovery",
-      '<div class="result"><h1>Recovery unconfirmed</h1><p>' +
-        recoveryRefusal +
-        "</p></div>",
-      status,
-    );
-  }
-  const message =
-    status === 403
-      ? "You do not have permission for this action."
-      : status === 409
-        ? "The release action was refused. Review the current generation and plan."
-        : "Refresh and check the release history before taking further action.";
-  return page(
-    "Production release",
-    '<div class="result"><h1>Check production release</h1><p>' +
-      message +
-      '</p><a href="/p/environment">Refresh</a></div>',
-    status,
-  );
-}
-export const environmentPage = Effect.fn("dashboard.environment")(function* (
-  request: Request,
-  session: EnvironmentSession,
-) {
-  const environment = yield* visitEnvironment(request, session).pipe(
-    Effect.catch((response) => Effect.succeed(response)),
-  );
-  if (environment instanceof Response) {
-    if (!session.recovery && environment.status < 400) return environment;
-    const refusal = environmentError(
-      environment.status >= 400 ? environment.status : 503,
-      session,
-    );
-    if (session.recovery) yield* releaseUnread(environment);
-    return refusal;
-  }
-  const view = Schema.decodeOption(
-    session.recovery ? HeldGateway : EnvironmentView,
-    { onExcessProperty: "error" },
-  )(environment);
-  if (Option.isNone(view)) return environmentError(503, session);
-  const { html, failures } = yield* renderWorkspace({
-    environment: view.value,
-  });
-  return failures.length || !html
-    ? environmentError(503, session)
-    : page(
-        session.recovery ? "Gateway recovery" : "Production release",
-        html,
-        200,
-        view.value.actions.length > 0,
-        environmentStyle,
       );
 });
 
