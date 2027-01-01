@@ -34,6 +34,7 @@ import { accept, refuse } from "./prediction.ts";
 import { withRuntime, type CoordinatorRuntime } from "./runtime.ts";
 import { json as encode, namespace, selected } from "./selected-fixture.ts";
 import {
+  agent,
   human,
   observer,
   reviewer,
@@ -42,6 +43,8 @@ import {
 } from "./signed-fixture.ts";
 
 const scope = "example/gateway/production";
+// A service with the same direct production Admin grant as the human.
+const promoter = "service:promoter.access";
 const before = Version.make("11111111-1111-4111-8111-111111111111");
 const next = Version.make("22222222-2222-4222-8222-222222222222");
 const previous = Deployment.fields.id.make(
@@ -421,10 +424,26 @@ const platform = Effect.fnUntraced(function* (
     target,
     put,
     move,
-    rules,
+    rules: initial,
     worker: gatewayHost,
     env,
   } = yield* selected(host, keys, production, []);
+  const rules = {
+    ...initial,
+    policy: {
+      ...initial.policy,
+      members: [
+        ...initial.policy.members,
+        { principal: promoter, team: "ops" },
+      ],
+    },
+    expiries: [
+      ...initial.expiries,
+      { principal: promoter, expires: initial.expiries[0]?.expires },
+    ],
+  };
+  yield* put(production + "/rules", rules);
+  const accessPolicy = yield* encode(rules.policy);
   const call = Effect.fnUntraced(function* (
     who: string,
     input: unknown,
@@ -441,6 +460,7 @@ const platform = Effect.fnUntraced(function* (
     return yield* Effect.promise(() =>
       gatewayHost.fetch(req, {
         ...env,
+        ACCESS_POLICY: accessPolicy,
         ENVIRONMENT_SCOPE: production,
         ENVIRONMENTS: namespace(host),
       }),
@@ -513,8 +533,8 @@ const platform = Effect.fnUntraced(function* (
     expect((yield* call(human, gateway)).status).toBe(409);
     return;
   }
-  expect((yield* call(reviewer, gateway)).status).toBe(403);
-  expect((yield* call(runner, gateway)).status).toBe(403);
+  for (const who of [reviewer, runner, observer, agent])
+    expect((yield* call(who, gateway)).status).toBe(403);
   expect((yield* call(human, { ...gateway, ...pair })).status).toBe(400);
   expect(
     (yield* call(human, { ...gateway, approval: sha("other plan") })).status,
@@ -524,13 +544,16 @@ const platform = Effect.fnUntraced(function* (
     expect((yield* call(human, crossed)).status).toBe(409);
     expect((yield* throughGateway("/p/platform", crossed)).status).toBe(409);
   }
-  expect(yield* success(yield* call(human, gateway))).toEqual(gateway);
-  expect(yield* success(yield* throughGateway("/p/platform", gateway))).toEqual(
-    gateway,
-  );
-  expect((yield* throughGateway("/p/platform", gateway, reviewer)).status).toBe(
-    403,
-  );
+  for (const who of [human, promoter]) {
+    expect(yield* success(yield* call(who, gateway))).toEqual(gateway);
+    expect(
+      yield* success(yield* throughGateway("/p/platform", gateway, who)),
+    ).toEqual(gateway);
+  }
+  for (const who of [reviewer, agent])
+    expect((yield* throughGateway("/p/platform", gateway, who)).status).toBe(
+      403,
+    );
   expect(
     (yield* throughGateway("/p/platform", { ...gateway, ...pair })).status,
   ).toBe(400);
@@ -663,12 +686,20 @@ const platform = Effect.fnUntraced(function* (
   expect(
     (yield* call(human, { ...requestRunner, origin: wrongOrigin })).status,
   ).toBe(409);
-  expect(yield* success(yield* call(human, requestRunner))).toEqual(
-    requestRunner,
-  );
+  for (const who of [human, promoter])
+    expect(yield* success(yield* call(who, requestRunner))).toEqual(
+      requestRunner,
+    );
 
   const runnerRequest = { action: "request", id: offer.id };
-  expect((yield* throughGateway("/p/runner", runnerRequest)).status).toBe(200);
+  expect(
+    (yield* throughGateway("/p/runner", runnerRequest, promoter)).status,
+  ).toBe(200);
+  // Only the Admin who requested the update can repeat that request.
+  expect((yield* call(human, requestRunner)).status).toBe(403);
+  expect(yield* success(yield* call(promoter, requestRunner))).toEqual(
+    requestRunner,
+  );
   yield* Effect.promise(() => site.put("runner/update-v1", stored));
   const data = { ...paired, target: expected, report };
   yield* put(key + "evidence", data);
@@ -756,6 +787,34 @@ const platform = Effect.fnUntraced(function* (
     (yield* measure(replacement, { target: live, observedAt })).status,
   ).toBe(409);
   expect((yield* view).health).toBe("unknown");
+
+  // A service acts only for the project its policy names and never as a
+  // nominated delegate. The moved selection refuses an accepted caller with
+  // 409, so 403 can only come from the identity check.
+  const { changeScope, ...unbound } = rules.policy;
+  const elsewhere = { ...changeScope, projectId: "other" };
+  const nominated = {
+    id: "nominated",
+    delegator: human,
+    agent: promoter,
+    team: "ops",
+    operation: live.operation,
+    generation: live.generation,
+    plan: live.plan,
+    expires: now + 600_000,
+  };
+  for (const [patch, person, service] of [
+    [{}, 409, 409],
+    [{ policy: unbound }, 409, 403],
+    [{ policy: { ...unbound, changeScope: elsewhere } }, 403, 403],
+    [{ revoked: [promoter] }, 409, 403],
+    [{ delegations: [nominated] }, 409, 403],
+  ] as const) {
+    const changed = yield* encode({ ...rules, ...patch });
+    yield* Effect.promise(() => control.put(production + "/rules", changed));
+    expect((yield* call(human, gateway)).status).toBe(person);
+    expect((yield* call(promoter, gateway)).status).toBe(service);
+  }
 });
 
 test(

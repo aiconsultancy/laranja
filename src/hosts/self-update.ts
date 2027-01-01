@@ -334,8 +334,9 @@ const switchTraffic = Effect.fn("update.switch")(function* (
 });
 const samePreflight = Schema.toEquivalence(GatewayPreflight);
 
-// A coordinated promotion needs a direct human Access session. The Access
-// client sends only its cookie. The provider client keeps its bearer token.
+// A coordinated promotion needs a person or service with direct production
+// Admin. The Access client sends only that identity's credentials. The
+// provider client keeps its bearer token.
 export const gatewayPreflight = Effect.fn("update.preflight")(function* (
   installed: GatewayBundle,
   digest: typeof approval.Type,
@@ -343,7 +344,6 @@ export const gatewayPreflight = Effect.fn("update.preflight")(function* (
   if (!installed.bindings.some(isCoordinator)) return;
   const binding = installed.bindings.find((entry) => entry.name === scope);
   if (!binding) return yield* fail();
-  yield* Config.Redacted("LARANJA_ACCESS_JWT");
   const expected = GatewayPreflight.make({
     kind: "gateway",
     approval: digest,

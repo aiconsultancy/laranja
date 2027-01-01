@@ -38,7 +38,13 @@ import {
 import { Target } from "./delivery.ts";
 import { Generation, isRollback } from "./environment.ts";
 import { Authority, JournalEntry, journalKey, started } from "./journal.ts";
-import { active, Delegation, grant, Rules } from "./permissions.ts";
+import {
+  active,
+  Delegation,
+  directOperator,
+  grant,
+  Rules,
+} from "./permissions.ts";
 import { verifyCandidate } from "./proof.ts";
 import { settledRelease, switchJournal } from "./timeline.ts";
 import { confirmed } from "./worker.ts";
@@ -241,7 +247,10 @@ export const platformPreflight = Effect.fn("coordinator.platformPreflight")(
       action: "Cancel",
       target: applied,
     });
-    if (!session.principal.startsWith("user:") || session.authority.delegation)
+    if (
+      !directOperator(session.rules, session.principal, applied) ||
+      session.authority.delegation
+    )
       return deny();
 
     const key = applied.scope + "/platform/activation";

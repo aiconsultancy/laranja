@@ -926,8 +926,7 @@ export function gatewayHandler(
   ) {
     if (request.method !== "POST") return error(405);
     const actor = yield* authorize(env.ACCESS_POLICY, request);
-    if (!actor.operator || !actor.principal.startsWith("user:"))
-      return error(403);
+    if (!actor.operator) return error(403);
     const configuredSite = yield* environmentBinding(env, request);
     if (!configuredSite) return error(404);
     return json(

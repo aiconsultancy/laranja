@@ -114,9 +114,11 @@ function directRole(
   );
 }
 
-// Service recovery needs an explicit production project. Existing human
+// Recovery and platform updates act on production directly. Authorise the
+// caller first. This checks the project and nomination, not Admin, expiry or
+// revocation. A service needs an explicit production project. Existing human
 // installations can predate project bindings.
-export function recoveryRole(
+export function directOperator(
   rules: typeof Rules.Type,
   principal: typeof Principal.Type,
   target: typeof Target.Type,
@@ -181,7 +183,7 @@ export function grant(
     if (principal.startsWith("user:"))
       return matchesProject(policy, target) ? result : undefined;
     return action !== "GatewayRecovery" &&
-      recoveryRole(rules, principal, target)
+      directOperator(rules, principal, target)
       ? result
       : undefined;
   }
@@ -264,7 +266,10 @@ export function possibleGrant(
   through: number,
 ) {
   const { principal, target, action } = required;
-  if (required.direct === "recovery" && !recoveryRole(rules, principal, target))
+  if (
+    required.direct === "recovery" &&
+    !directOperator(rules, principal, target)
+  )
     return false;
   let at = from;
   if (action === "Rollback" && required.replacing) {
