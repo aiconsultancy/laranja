@@ -391,6 +391,10 @@ test("a damaged record never blocks the next release or the dashboard", async ()
   env.STORE.get = get;
   expect((await history()).releases[1]?.switched).toBeNull();
   await release("third", 2);
+  // A later gateway may add fields before someone rolls it back.
+  const saved = values.get("releases/1") ?? "";
+  values.set("releases/1", saved.replace("{", '{"added":true,'));
+  expect((await history()).releases).toHaveLength(3);
   values.set("releases/1", "{}");
   expect((await history()).releases.map((r) => Number(r.generation))).toEqual([
     3, 2,

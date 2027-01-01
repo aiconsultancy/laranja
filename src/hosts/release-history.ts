@@ -116,13 +116,11 @@ export const readRecord = Effect.fn("history.release")(function* (
     try: () => item.text(),
     catch: releaseFailure,
   });
-  const record = Schema.decodeOption(recordCodec)(body, {
-    onExcessProperty: "error",
-  });
-  // A damaged record is no target. It must not hide the releases around it.
-  if (Option.isNone(record) || record.value.generation !== generation)
-    return yield* ReleaseError.make({ reason: "no-rollback-target" });
-  return record.value;
+  // Ignore fields a later gateway may add. A damaged record is no target, and
+  // must not hide the releases around it.
+  return yield* Schema.decodeEffect(recordCodec)(body).pipe(
+    Effect.mapError(() => ReleaseError.make({ reason: "no-rollback-target" })),
+  );
 });
 
 // A missing or mismatched proof leaves the release visible but not restorable.
