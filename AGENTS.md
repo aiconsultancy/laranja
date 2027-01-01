@@ -4,7 +4,7 @@ Develop reusable Laranja features, tests, release tooling and documentation here
 
 ## Start here, including after compaction
 
-Read the [architecture and what to build next](docs/architecture.md) before choosing the next slice. For tracked v1 work, check LAR-2, the owning issue, its blockers, latest status and evidence. Verify the branch, base, open PRs and relevant deployment receipts. Resume the first unproved acceptance test for the requested outcome. If the tracker is unavailable, use the public delivery order and PR history and record what remains unverified.
+Read the [architecture and what to build next](docs/architecture.md) before choosing the next slice. For tracked v1 work, check LAR-2, the owning issue, its blockers, latest status and evidence. Verify the branch, base, open PRs and relevant deployment receipts. Resume the first unproved acceptance test for the requested outcome. If the tracker is unavailable, use the guide's list and the PR history and record what remains unverified.
 
 - Start each new Laranja issue or tracker with an architecture check. Link the [public guide](https://github.com/aiconsultancy/laranja/blob/main/docs/architecture.md) and, in Subspace, LAR-DOC-1 on LAR-2. Name the affected boundary and the acceptance evidence required.
 - Keep one Change independent of its source host. Use one release contract and one decision authority per environment. Preserve the independent recovery route. Distinguish the target design, offline evidence, merged code and observed production behaviour.

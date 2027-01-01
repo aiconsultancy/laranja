@@ -534,7 +534,7 @@ const sources = Effect.fn("gateway.sources")(function* (
   );
   return result;
 });
-export function gatewayHandler(
+export function gateway(
   authorize: ReturnType<typeof verifier>,
   source: typeof fetchSite = makeGithubSource(),
 ) {
@@ -623,10 +623,9 @@ export function gatewayHandler(
     actor: Actor,
     canImport: boolean,
   ) =>
-    mcp(
-      request,
-      active(env.STORE),
-      actor.operator
+    mcp(request, {
+      active: active(env.STORE),
+      runner: actor.operator
         ? (id) =>
             runnerControl(
               env.STORE,
@@ -634,7 +633,7 @@ export function gatewayHandler(
               id ? { action: "request", id } : undefined,
             )
         : undefined,
-      canImport
+      publish: canImport
         ? (input) =>
             importPreview(env, input).pipe(
               Effect.map(({ receipt }) => receipt),
@@ -645,18 +644,21 @@ export function gatewayHandler(
               ),
             )
         : undefined,
-      canReadReleaseView(actor)
+      handover: canReadReleaseView(actor)
         ? readHandover(env.STORE, actor, new URL(request.url))
         : undefined,
-      actor.changeScope
-        ? (input) => runChange(env.STORE, actor, input)
-        : undefined,
-      { allowed: actor.allowed, run: (cmd) => run(env.STORE, cmd, actor) },
-      actor.changeScope ? session(env, request, actor) : undefined,
-      canReadReleaseView(actor)
+      history: canReadReleaseView(actor)
         ? (query) => readReleases(env.STORE, actor, query)
         : undefined,
-    );
+      change: actor.changeScope
+        ? (input) => runChange(env.STORE, actor, input)
+        : undefined,
+      release: {
+        allowed: actor.allowed,
+        run: (cmd) => run(env.STORE, cmd, actor),
+      },
+      project: actor.changeScope ? session(env, request, actor) : undefined,
+    });
   const commandRequest = Effect.fn("gateway.command")(function* (
     request: Request,
     env: Bindings,
@@ -842,21 +844,14 @@ export function gatewayHandler(
       ? yield* commandRequest(request, env)
       : error(404);
   });
-  // Keep the request inside the caller's lifetime for in-process clients.
-  return (request: Request, env: Bindings) =>
-    handle(request, env).pipe(
-      Effect.catch((e) =>
-        Effect.succeed(e instanceof Response ? e : error(503)),
-      ),
-    );
-}
-
-export function gateway(...args: Parameters<typeof gatewayHandler>) {
-  const handle = gatewayHandler(...args);
   return {
-    fetch(request: Request, env: Bindings) {
-      return Effect.runPromise(handle(request, env));
-    },
+    fetch: (request: Request, env: Bindings) =>
+      handle(request, env).pipe(
+        Effect.catch((e) =>
+          Effect.succeed(e instanceof Response ? e : error(503)),
+        ),
+        Effect.runPromise,
+      ),
   };
 }
 export default gateway(verifier());

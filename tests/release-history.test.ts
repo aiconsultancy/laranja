@@ -467,7 +467,7 @@ test("the dashboard lists releases and restores the one a person confirms", asyn
 });
 
 test("the CLI reads the same history through Access", async () => {
-  const { release, call, history } = installation();
+  const { release, rollback, call, history, values } = installation();
   await release("first", 0);
   await release("second", 1);
   const expected = await history();
@@ -525,4 +525,30 @@ test("the CLI reads the same history through Access", async () => {
       "restore: laranja rollback --generation 2 --to 1",
     ].join("  "),
   );
+
+  // Cover a rollback, a release with no recorded caller, unreadable evidence
+  // and a page that leads to older releases.
+  expect((await rollback(2)).status).toBe(200);
+  for (let i = 3; i < 11; i++) await release("site " + String(i), i);
+  const [second] = (await history(owner, "?before=3")).releases;
+  values.set(
+    "releases/2",
+    JSON.stringify({
+      generation: 2,
+      artifactDigest: second?.artifactDigest,
+      evidence: "0".repeat(64),
+      switched: null,
+      switchedAt: null,
+    }),
+  );
+  await Effect.runPromise(run());
+  const page = String(lines[2]).split("\n");
+  expect(page[0]).toStartWith("11 · live  promote  user:owner  ");
+  expect(page[8]).toStartWith("3  rollback to 1  user:owner  ");
+  expect(page[9]).toStartWith(
+    "2  unrecorded  unknown  unknown time  evidence unavailable  ",
+  );
+  expect(page[10]).toBe("Older releases: laranja history --before 2");
+  await Effect.runPromise(run("--before", "1"));
+  expect(lines[3]).toBe("No releases recorded in this range.");
 });

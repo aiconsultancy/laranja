@@ -60,7 +60,7 @@ test("release_handover advertises a read-only tool and returns the shared payloa
     return handover;
   });
   const dispatch = (incoming: Request) =>
-    Effect.runPromise(mcp(incoming, active, undefined, undefined, read));
+    Effect.runPromise(mcp(incoming, { active, handover: read }));
 
   const discovery = await dispatch(request("tools/list"));
   expect(await discovery.json()).toMatchObject({
@@ -95,9 +95,11 @@ test("release_handover advertises a read-only tool and returns the shared payloa
 
 test("release_handover keeps unauthorised and unavailable snapshots private", async () => {
   const active = Effect.succeed([]);
-  const discovery = await Effect.runPromise(mcp(request("tools/list"), active));
+  const discovery = await Effect.runPromise(
+    mcp(request("tools/list"), { active }),
+  );
   expect(await discovery.text()).not.toContain("release_handover");
-  const denied = await Effect.runPromise(mcp(call(), active));
+  const denied = await Effect.runPromise(mcp(call(), { active }));
   expect(await denied.json()).toEqual({
     jsonrpc: "2.0",
     id: 1,
@@ -105,7 +107,7 @@ test("release_handover keeps unauthorised and unavailable snapshots private", as
   });
 
   const unavailable = await Effect.runPromise(
-    mcp(call(), active, undefined, undefined, Effect.fail("private detail")),
+    mcp(call(), { active, handover: Effect.fail("private detail") }),
   );
   expect(await unavailable.json()).toEqual({
     jsonrpc: "2.0",
@@ -119,14 +121,9 @@ test("release tools require exact arguments and a current grant before dispatch"
   let allowed = true;
   const dispatch = (incoming: Request) =>
     Effect.runPromise(
-      mcp(
-        incoming,
-        Effect.succeed([]),
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        {
+      mcp(incoming, {
+        active: Effect.succeed([]),
+        release: {
           allowed: (action) => allowed && action === "promote",
           run: (command) =>
             Effect.sync(() => {
@@ -134,7 +131,7 @@ test("release tools require exact arguments and a current grant before dispatch"
               return new Response(null, { status: 409 });
             }),
         },
-      ),
+      }),
     );
   const discover = await dispatch(request("tools/list"));
   expect(await discover.json()).toMatchObject({

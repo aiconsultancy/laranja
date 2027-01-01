@@ -409,15 +409,16 @@ const listPreviews = Effect.fn("mcp.listPreviews")(function* <E>(
     return toolError(-32603, "Preview records unavailable");
   return yield* structured(previewList(rows.value, endpoint));
 });
+// A missing provider hides its tools and refuses their calls.
 interface Providers<E, F> {
   readonly active: Effect.Effect<typeof Recent.Type, E>;
-  readonly runner: Runner | undefined;
-  readonly publish: Publisher | undefined;
-  readonly handover: Effect.Effect<typeof Handover.Type, F> | undefined;
-  readonly change: ChangeCall | undefined;
-  readonly project: ProjectSession | undefined;
-  readonly release: ApplicationRelease | undefined;
-  readonly history: ReleaseHistoryReader | undefined;
+  readonly runner?: Runner | undefined;
+  readonly publish?: Publisher | undefined;
+  readonly handover?: Effect.Effect<typeof Handover.Type, F> | undefined;
+  readonly change?: ChangeCall | undefined;
+  readonly project?: ProjectSession | undefined;
+  readonly release?: ApplicationRelease | undefined;
+  readonly history?: ReleaseHistoryReader | undefined;
 }
 function availableTools<E, F>(providers: Providers<E, F>) {
   const { release, project } = providers;
@@ -482,27 +483,8 @@ const dispatch = Effect.fn("mcp.tool")(function* <E, F>(
 });
 export const mcp = Effect.fn("gateway.mcp")(function* <E, F>(
   request: Request,
-  active: Effect.Effect<typeof Recent.Type, E>,
-  runner?: Runner,
-  publish?: Publisher,
-  ...[handover, change, release, project, history]: [
-    handover?: Effect.Effect<typeof Handover.Type, F>,
-    change?: ChangeCall,
-    release?: ApplicationRelease,
-    project?: ProjectSession,
-    history?: ReleaseHistoryReader,
-  ]
+  providers: Providers<E, F>,
 ) {
-  const providers = {
-    active,
-    runner,
-    publish,
-    handover,
-    change,
-    release,
-    project,
-    history,
-  };
   const endpoint = new URL(request.url);
   const rejection = validate(request, endpoint.origin);
   if (rejection) return rejection;

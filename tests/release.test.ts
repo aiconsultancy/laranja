@@ -95,7 +95,7 @@ test("serving stops on a malformed release pointer or missing files", async () =
   const pointer = values.get("release");
   if (typeof pointer !== "string") throw new Error("Missing release pointer");
   const next = await verified("next", 1);
-  const wrapped = `{"_tag":"PilotWriterFence","version":"r2-v1","pointer":${pointer}}`;
+  const wrapped = `{"pointer":${pointer}}`;
   for (const malformed of ["{}", "\uFEFF" + pointer, pointer + "}", wrapped]) {
     values.set("release", malformed);
     expect((await call("/")).status).toBe(503);

@@ -29,7 +29,7 @@ An authorised agent must be able to complete its task unattended under its own i
 
 The gateway is the only writer of an environment's release.
 
-- **Two identities.** The verifier of a release and the identity that promotes it must differ. This is the one separation that stops a single mistake or stolen credential from reaching production.
+- **Two identities.** The verifier of a release and the identity that promotes it must differ. This stops a single mistake or stolen credential from reaching production. On a hosted Change, whoever approves a candidate also cannot select it.
 - **Exact files.** Evidence is stored under its own hash and names the files by digest. Promotion and rollback both check the evidence and the stored bytes.
 - **One atomic switch.** A release is a single conditional write that also records who made it. A request based on an old generation is refused, so nothing is lost when two callers race.
 - **Rollback always available.** Any production Admin can restore an earlier verified release at any time. Never make rollback wait for health checks, a second person or the release that went wrong.
