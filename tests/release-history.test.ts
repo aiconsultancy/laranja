@@ -66,7 +66,6 @@ const row = (
   switchedAt: start + generation * 1000,
   change: {
     changeId: receipt.changeId,
-    version: receipt.version,
     head: receipt.head,
     verifier: "user:check",
   },
@@ -154,6 +153,25 @@ test("rollback refuses an impossible target and leaves production unchanged", as
   expect((await rollback(3, 1)).status).toBe(412);
   expect(values.get("release")).toBe(before);
   expect(await live()).toBe("third");
+});
+
+test("a production Admin without preview access can find and restore a release", async () => {
+  const { release, rollback, history, call, env, live } = installation();
+  await release("first", 0);
+  await release("second", 1);
+  await release("third", 2);
+  env.ACCESS_POLICY = JSON.stringify({
+    ...policy,
+    members: policy.members.filter(
+      (m) => m.principal !== "user:prod" || m.team === "prod",
+    ),
+  });
+  const operator = await sign("prod");
+  expect((await call("/p/handover", undefined, operator)).status).toBe(403);
+  const offer = (await history(operator)).releases[2]?.rollback;
+  expect(offer?.to).toBe(Generation.make(1));
+  expect((await rollback(3, offer?.to, operator)).status).toBe(200);
+  expect(await live()).toBe("first");
 });
 
 test("only production operators can restore, and readers see no offer", async () => {
@@ -317,7 +335,7 @@ test("an upgraded gateway reads and restores releases it did not record", async 
   await original.release("first", 0);
   await original.release("second", 1);
   // The earlier gateway wrote the same state with no record or actor.
-  const { values, history, rollback, live } = installation();
+  const { values, history, rollback, live, release } = installation();
   for (const [key, value] of original.values)
     if (!key.startsWith("releases/")) values.set(key, value);
   const { releases } = await history();
@@ -328,14 +346,39 @@ test("an upgraded gateway reads and restores releases it did not record", async 
   expect(releases.map((r) => r.change)).toEqual(
     (await original.history()).releases.map((r) => r.change),
   );
-  expect((await rollback(2, 1)).status).toBe(200);
+  // Replacing the live release must not lose the one only the state names.
+  await release("third", 2);
+  expect((await history()).releases.map((r) => Number(r.generation))).toEqual([
+    3, 2, 1,
+  ]);
+  expect((await rollback(3, 1)).status).toBe(200);
   expect(await live()).toBe("first");
-  expect((await rollback(3, 2)).status).toBe(200);
+  expect((await rollback(4, 2)).status).toBe(200);
   expect(await live()).toBe("second");
 });
 
+test("history offers the same bytes that a rollback restores", async () => {
+  const { release, rollback, history, values, live } = installation();
+  const first = await release("first", 0);
+  const second = await release("second", 1);
+  const third = await release("third", 2);
+  // An operator restored older state, so this number already has a record.
+  const record = values.get("releases/2") ?? "";
+  values.set(
+    "releases/2",
+    record
+      .replace(second.artifactDigest, first.artifactDigest)
+      .replace(second.promote.evidence, first.promote.evidence),
+  );
+  const entry = (await history()).releases[1];
+  expect(entry?.artifactDigest).toBe(second.artifactDigest);
+  expect((await rollback(3, 2)).status).toBe(200);
+  expect(await live()).toBe("second");
+  expect(third.artifactDigest).not.toBe(second.artifactDigest);
+});
+
 test("a damaged record never blocks the next release or the dashboard", async () => {
-  const { release, values, call, history, env } = installation();
+  const { release, rollback, values, call, history, env } = installation();
   await release("first", 0);
   const get = env.STORE.get.bind(env.STORE);
   env.STORE.get = async (key) => {
@@ -347,12 +390,32 @@ test("a damaged record never blocks the next release or the dashboard", async ()
   await release("second", 1);
   env.STORE.get = get;
   expect((await history()).releases[1]?.switched).toBeNull();
+  await release("third", 2);
   values.set("releases/1", "{}");
+  expect((await history()).releases.map((r) => Number(r.generation))).toEqual([
+    3, 2,
+  ]);
+  expect((await rollback(3, 1)).status).toBe(409);
+  await release("fourth", 3);
+  env.STORE.get = async (key) => {
+    if (key.startsWith("releases/")) throw new Error("storage unavailable");
+    return get(key);
+  };
   expect((await call("/p/history")).status).toBe(503);
   const page = await call("/p/");
   expect(page.status).toBe(200);
   expect(await page.text()).toContain("Release history is unavailable");
-  await release("third", 2);
+});
+
+test("unreadable evidence is not reported as missing", async () => {
+  const { release, values, history, call } = installation();
+  const first = await release("first", 0);
+  await release("second", 1);
+  values.delete("verified/" + first.promote.evidence);
+  const entry = (await history()).releases[1];
+  expect(entry?.change).toBeNull();
+  expect(entry?.rollback).toBeUndefined();
+  expect(await (await call("/p/")).text()).toContain("Evidence unavailable");
 });
 
 test("the dashboard lists releases and restores the one a person confirms", async () => {
@@ -445,8 +508,9 @@ test("the CLI reads the same history through Access", async () => {
       "promote",
       "user:owner",
       "2027-01-01T12:00:01.000Z",
-      "CH-12 " + String(expected.releases[1]?.change?.head.slice(0, 12)),
+      `CH-12 ${String(expected.releases[1]?.change?.head.slice(0, 12))} verified by user:check`,
       String(expected.releases[1]?.artifactDigest.slice(0, 12)),
+      "restore: laranja rollback --generation 2 --to 1",
     ].join("  "),
   );
 });

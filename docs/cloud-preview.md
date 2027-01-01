@@ -178,7 +178,7 @@ R2 stores create-only bundles under `assets/<digest>` and immutable verification
 
 ### See past releases and roll back
 
-`laranja history` lists releases from the newest, ten at a time. Each entry shows the generation, who switched it and when, and the Change, revision and verifier behind it. The dashboard and the `release_history` MCP tool show the same list to anyone who can read previews and production status. Only a production Admin sees a rollback offer.
+`laranja history` lists releases from the newest, ten at a time. Each entry shows the generation, who switched it and when, and the Change, revision and verifier behind it. Anyone who can read production status can use the command. The dashboard and the `release_history` MCP tool show the same list to those who can also read previews. Only a production Admin sees a rollback offer.
 
 ```sh
 laranja history
@@ -191,8 +191,8 @@ A rollback is a new generation, so it appears in the history too. If a reply is 
 
 The gateway saves the caller's identity in the same write that switches the release. Before the next switch it copies the outgoing release to `releases/<generation>`, which is never overwritten. Keep that prefix with `assets/` and `verified/`, private, backed up and outside preview expiry rules. Releases made by an older gateway show no caller. Those already replaced before the upgrade are missing from the list, except the one directly before the live release. An entry without evidence cannot be restored.
 
-If a stored record, its evidence or its bundle is missing or damaged, restore the original object from a trusted backup. Registering a new preview cannot repair it.
+The list leaves out a missing or damaged record and marks evidence it cannot read. Restore the original object from a trusted backup. Registering a new preview cannot repair it.
 
-A conflict leaves the losing request unapplied. On a timeout or failed public check the write may already have succeeded. Check status and the live URL before deciding whether to roll back. Status reads the pointer only. A missing release object means an empty installation. Protect it against deletion and keep an independent backup of the bucket for recovery from operator error. Restore under a write freeze and revoke old sessions and restore a generation above the highest recorded value before resuming. Never reset a generation to retry a command.
+A conflict leaves the losing request unapplied. On a timeout or failed public check the write may already have succeeded. Check status and the live URL before deciding whether to roll back. Status reads the pointer only. A missing release object means an empty installation. Protect it against deletion and keep an independent backup of the bucket for recovery from operator error. Restore under a write freeze and revoke old sessions and restore a generation above both the last live one and every number under `releases/` before resuming. Never reset a generation to retry a command.
 
 Expiry stops serving a preview. Set an R2 lifecycle rule scoped to `previews/` for removal after two days. Bundles remain until operator cleanup and incur storage and per-request costs. Keep all referenced assets. To retire a disposable installation remove the Worker, retire its policy and empty and delete only its dedicated bucket.

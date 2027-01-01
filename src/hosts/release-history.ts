@@ -41,7 +41,6 @@ const Entry = Schema.Struct({
   change: Schema.NullOr(
     Schema.Struct({
       changeId: Evidence.fields.receipt.fields.changeId,
-      version: Evidence.fields.receipt.fields.version,
       head: Evidence.fields.receipt.fields.head,
       verifier: Evidence.fields.verifier,
     }),
@@ -52,17 +51,7 @@ export const ReleaseHistory = Schema.Struct({
   generation: Generation,
   releases: Schema.Array(Entry).check(Schema.isMaxLength(pageSize)),
   next: Schema.NullOr(Generation),
-}).check(
-  Schema.makeFilter(({ generation, releases }) =>
-    releases.every(
-      (r) =>
-        !r.rollback ||
-        (r.rollback.generation === generation &&
-          r.rollback.to === r.generation &&
-          r.generation < generation),
-    ),
-  ),
-);
+});
 
 const switchCodec = Schema.fromJsonString(Switch);
 const recordCodec = Schema.fromJsonString(ReleaseRecord);
@@ -95,16 +84,23 @@ export function liveRelease(
   };
 }
 
+const unrecorded = { switched: null, switchedAt: null };
 /**
  * Keep the outgoing release before replacing it. Retries and racing requests
- * write the same bytes, so an existing record is already correct.
+ * write the same bytes, so an existing record is left alone. An older gateway
+ * kept the release before that one only in the state, so save it too.
  */
 export const archiveRelease = Effect.fn("history.archive")(function* (
   store: Store,
-  release: typeof ReleaseRecord.Type,
+  state: typeof State.Type,
+  live: typeof ReleaseRecord.Type,
 ) {
-  const body = yield* Schema.encodeEffect(recordCodec)(release);
-  yield* put(store, recordPath(release.generation), body, create);
+  const previous = live.switched ? undefined : previousRelease(state);
+  const outgoing = previous ? [{ ...previous, ...unrecorded }, live] : [live];
+  for (const release of outgoing) {
+    const body = yield* Schema.encodeEffect(recordCodec)(release);
+    yield* put(store, recordPath(release.generation), body, create);
+  }
 });
 
 export const readRecord = Effect.fn("history.release")(function* (
@@ -116,17 +112,18 @@ export const readRecord = Effect.fn("history.release")(function* (
     catch: releaseFailure,
   });
   if (!item) return yield* ReleaseError.make({ reason: "no-rollback-target" });
-  const record = yield* Schema.decodeEffect(recordCodec)(
-    yield* Effect.tryPromise({
-      try: () => item.text(),
-      catch: releaseFailure,
-    }),
-    { onExcessProperty: "error" },
-  );
-  if (record.generation !== generation)
-    return yield* ReleaseError.make({ reason: "unavailable" });
-  return record;
-}, Effect.mapError(releaseFailure));
+  const body = yield* Effect.tryPromise({
+    try: () => item.text(),
+    catch: releaseFailure,
+  });
+  const record = Schema.decodeOption(recordCodec)(body, {
+    onExcessProperty: "error",
+  });
+  // A damaged record is no target. It must not hide the releases around it.
+  if (Option.isNone(record) || record.value.generation !== generation)
+    return yield* ReleaseError.make({ reason: "no-rollback-target" });
+  return record.value;
+});
 
 // A missing or mismatched proof leaves the release visible but not restorable.
 const provenance = Effect.fnUntraced(function* (
@@ -166,8 +163,12 @@ export const readHistory = Effect.fn("history.read")(function* (
         () => Effect.succeed(undefined),
       ),
     );
-    if (saved || generation !== previous?.generation) return saved;
-    return { ...previous, switched: null, switchedAt: null };
+    // Rollback trusts the live state for this release, so show the same one.
+    if (generation !== previous?.generation) return saved;
+    return saved?.artifactDigest === previous.artifactDigest &&
+      saved.evidence === previous.evidence
+      ? saved
+      : { ...previous, ...unrecorded };
   });
   const entry = Effect.fnUntraced(function* (
     generation: typeof Generation.Type,
@@ -184,7 +185,6 @@ export const readHistory = Effect.fn("history.read")(function* (
       change: proof
         ? {
             changeId: proof.receipt.changeId,
-            version: proof.receipt.version,
             head: proof.receipt.head,
             verifier: proof.verifier,
           }

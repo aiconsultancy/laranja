@@ -48,7 +48,7 @@ export type ReleaseHistoryReader = (
 export const historyTool = {
   name: HistoryCall.fields.name.literal,
   description:
-    "Read production releases, newest first, with who switched each one and its verified Change. Pass next as before for older releases. An entry with rollback can be restored by passing its exact generation and to values to rollback_release.",
+    "Read production releases, newest first, with who switched each one and its verified Change. A null change beside an evidence ID means the evidence could not be read. Pass next as before for older releases. An entry with rollback can be restored by passing its exact generation and to values to rollback_release.",
   inputSchema: jsonSchema(HistoryQuery),
   outputSchema: jsonSchema(ReleaseHistory),
   annotations: { readOnlyHint: true, openWorldHint: false },

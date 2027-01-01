@@ -20,13 +20,20 @@ function renderHistory(history: typeof ReleaseHistory.Type) {
       r.switchedAt === null
         ? "unknown time"
         : DateTime.formatIso(DateTime.makeUnsafe(r.switchedAt)),
-      r.change ? r.change.changeId + " " + r.change.head.slice(0, 12) : "",
+      r.change
+        ? `${r.change.changeId} ${r.change.head.slice(0, 12)} verified by ${r.change.verifier}`
+        : r.evidence
+          ? "evidence unavailable"
+          : "no evidence",
       r.artifactDigest.slice(0, 12),
-    ]
-      .filter(Boolean)
-      .join("  "),
+      ...(r.rollback
+        ? [
+            `restore: laranja rollback --generation ${r.rollback.generation} --to ${r.generation}`,
+          ]
+        : []),
+    ].join("  "),
   );
-  if (!rows.length) rows.push("No releases recorded.");
+  if (!rows.length) rows.push("No releases recorded in this range.");
   if (history.next !== null)
     rows.push("Older releases: laranja history --before " + history.next);
   return rows.join("\n");

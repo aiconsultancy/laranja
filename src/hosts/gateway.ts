@@ -748,12 +748,15 @@ export function gatewayHandler(
     path: string,
   ) {
     const actor = yield* authorize(env.ACCESS_POLICY, request);
-    if (!canReadReleaseView(actor)) return error(403);
+    // History describes production alone, so it needs no preview grant.
+    const history = path === "/p/history";
+    if (!(history ? actor.allowed("status") : canReadReleaseView(actor)))
+      return error(403);
     if (request.method !== "GET") return getMethodError();
     if (configured(env)) return error(409);
     const url = new URL(request.url);
     return json(
-      path === "/p/history"
+      history
         ? yield* readReleases(env.STORE, actor, yield* historyQuery(url))
         : yield* readHandover(env.STORE, actor, url),
     );

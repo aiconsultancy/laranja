@@ -198,7 +198,13 @@ function historyRow(
           live ? h.small("live") : null,
           h.p(h.bdi(switchSummary(r))),
         ),
-        h.div(h.span("Change"), h.bdi(r.change?.changeId ?? "Not recorded")),
+        h.div(
+          h.span("Change"),
+          h.bdi(
+            r.change?.changeId ??
+              (r.evidence ? "Evidence unavailable" : "Not recorded"),
+          ),
+        ),
         h.div(
           h.span("Released · UTC"),
           time
@@ -230,9 +236,11 @@ function historyRow(
   );
 }
 function historyPanel(h: Tags, history: typeof ReleaseHistory.Type | null) {
-  const message = history
-    ? "Releases will appear here after the first promotion."
-    : "Release history is unavailable. Refresh to check again.";
+  const message = !history
+    ? "Release history is unavailable. Refresh to check again."
+    : history.generation
+      ? "No releases were recorded in this range."
+      : "Releases will appear here after the first promotion.";
   return h.div
     .class("list history")
     .children(

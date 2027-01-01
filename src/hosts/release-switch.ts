@@ -63,7 +63,7 @@ export const switchRelease = Effect.fn("release.switch")(function* (
   const customMetadata = yield* switchMetadata(
     describeSwitch(cmd, actor.principal),
   );
-  if (release) yield* archiveRelease(store, release);
+  if (release) yield* archiveRelease(store, state, release);
   // The final journal read admits forward traffic only after receipt and
   // bundle validation. Rollback restores a previously authorised release.
   if (pending) {
