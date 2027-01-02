@@ -17,17 +17,14 @@ Affected services, risk to data and recovery path. If it needs [an approver](../
 | Base SHA | Head SHA | Review and actual model or person | UTC | Verdict | Evidence reference and disposition |
 | --- | --- | --- | --- | --- | --- |
 
-Keep earlier attempts and add a row for each follow-up. Use safe references and omit private transcripts. For an approver, link the approval made from their own account. A pending required approval blocks merge.
+Keep earlier attempts and add a row for each follow-up. Use safe references and omit private transcripts. Quote the maintainer's instruction to merge, or link another approver's own approval. A pending required approval blocks merge.
 
 ## Required reviews
 
-Replace HEAD_SHA with the full output of `git rev-parse HEAD`. Check a line only once that review and any [follow-up](../docs/quality.md#when-to-repeat-a-review) cover this commit. Remove the lines for [reviews this PR does not need](../AGENTS.md#reviews).
+Replace HEAD_SHA with the full output of `git rev-parse HEAD`. Tick a line only once that review and any [follow-up](../docs/quality.md#when-to-repeat-a-review) cover this commit and approve it. Remove the lines for [reviews this PR does not need](../AGENTS.md#reviews).
 
 - [ ] thermo-nuclear-code-quality-review HEAD_SHA
 - [ ] thermo-nuclear-review HEAD_SHA
 - [ ] thermo-nuclear-test-review HEAD_SHA
-
-Replace each reference with its own evidence ID. Use approved-with-observations where it applies.
-
-- [ ] defect-review claude-opus-5-6 xhigh HEAD_SHA approved REF_A
-- [ ] defect-review gpt-6.2-sol xhigh HEAD_SHA approved REF_B
+- [ ] defect-review-1 HEAD_SHA
+- [ ] defect-review-2 HEAD_SHA

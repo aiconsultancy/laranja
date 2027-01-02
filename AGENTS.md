@@ -49,8 +49,8 @@ Every PR gets five reviews before it opens. Each one finds faults the others mis
 
 The exception is a PR that changes only `README.md` or Markdown under `docs/`. It needs just the security and code quality reviews, unless it also [needs an approver](#changes-that-also-need-an-approver). Any change to `docs/quality.md` still needs all five.
 
-- **Independent.** Start a new session for each review. Give it the skill, the change and the request in the requester's own words. Leave out your conversation, your opinion and the other reviews. A reviewer can be the same model as the author and follows this file like any other agent. Whoever wrote or directed the change does not review it.
-- **Read-only.** A reviewer can read any file you can. It cannot edit, push, post or merge. The [quality guide](docs/quality.md#run-a-review) has the commands.
+- **Independent.** Start a new session for each review. Give it the skill, the change and the request quoted from the issue. Label anything you add as yours. Leave out your conversation, your opinion and the other reviews. A reviewer can be the same model as the author and follows this file like any other agent. Whoever wrote or directed the change does not review it.
+- **Read-only.** A reviewer can read any file you can. It has no access to GitHub or the tracker, and cannot edit, push, post or merge. The [quality guide](docs/quality.md#run-a-review) has the commands.
 - **Two rounds.** Fix the blockers, then have new sessions check the fixes. If they still find blockers, stop patching, rethink the design and start again.
 
 The review rules, approval rules and skills on the target branch apply, so a PR cannot relax its own. The thermo-nuclear skills come from [Cursor’s Thermos plugin](https://github.com/cursor/plugins/tree/dc415439eebed0cd8fddb11e896dee43bce9d8b0/thermos) under the MIT notices beside them. We added the questions about unneeded code and wrote the defect and test reviews. Make changes in [AICD’s skills marketplace](https://github.com/aiconsultancy/skills-marketplace/tree/main/plugins/thermo-nuclear-reviews) first, then copy them here.
@@ -66,7 +66,9 @@ Get an approver as well when a change affects any of these, even in a Markdown f
 
 Judge the effect on services, data, callers and recovery, not the size of the diff. If you are unsure, get one.
 
-The approver is a person or an agent whose approval rights were granted outside the PR. They did not write, direct or review the change, and its author did not start or instruct them. Asking them to look is fine, and so is having asked for the outcome. They check the final commit and that no blocker is open, then approve from their own account before merge. A line the author adds to the PR does not count. People and agents follow the same rules.
+**The maintainer approves by telling an agent to merge.** This counts even though agents open PRs from the maintainer's account. Quote the instruction in the PR with its date.
+
+Anyone else who approves is a person or an agent whose approval rights were granted outside the PR. They did not write, direct or review the change, and its author did not start or instruct them. Asking them to look is fine, and so is having asked for the outcome. They check the final commit and that no blocker is open, then approve from their own account before merge. People and agents follow the same rules.
 
 ## Engineering reference
 

@@ -47,13 +47,20 @@ Both required checks remain on protected main. GitHub tests the proposed merge o
 
 ## Run a review
 
-[AGENTS.md](../AGENTS.md#reviews) says which reviews a change needs. Commit the change first. Save the request, in the requester's own words, in `$REQUEST`. Then build the prompt for the skill named in `$SKILL`. Stop if any part of it fails:
+[AGENTS.md](../AGENTS.md#reviews) says which reviews a change needs. Commit the change first. Then prepare two files:
+
+- **`$ISSUE`** is the issue, exported from the tracker and not edited. For a GitHub issue, use `gh issue view <number> --comments > "$ISSUE"`. If the request came in chat, quote it in the issue first.
+- **`$NOTES`** is anything you add, such as the results of your checks or a discussion the reviewer needs. Leave out other reviewers' findings. Reviewers see it labelled as yours.
+
+Build the prompt for the skill named in `$SKILL`. Stop if any part of it fails:
 
 ```sh
 git fetch origin && {
   git show "origin/main:.agents/skills/$SKILL/SKILL.md" &&
-  printf '\nThe request:\n\n' &&
-  cat "$REQUEST" &&
+  printf '\nThe request, quoted from the issue:\n\n' &&
+  cat "$ISSUE" &&
+  printf '\nAdded by the author of the change, not the requester:\n\n' &&
+  cat "$NOTES" &&
   printf '\nFollow AGENTS.md. Finish with approved, approved-with-observations or changes-requested.\nThe change is this branch against origin/main:\n\n' &&
   git diff origin/main...HEAD
 } > "$PROMPT"
@@ -71,9 +78,9 @@ codex exec --model gpt-6.2-sol -c 'model_reasoning_effort="xhigh"' \
   --disable apps --disable plugins - < "$PROMPT"
 ```
 
-Both can read any file you can, and the Git history, but cannot change anything. They skip saved permissions, hooks and connected services, any of which could let a reviewer push or post. Opus also skips saved memory, which could hold the author's notes. They cannot run most tests, so add the results of your checks to the prompt, with any GitHub or tracker discussion they need. Leave out other reviewers' findings.
+Both can read any file you can, and the Git history, but cannot change anything. They skip saved permissions, hooks and connected services, any of which could let a reviewer push or post. Opus also skips saved memory, which could hold the author's notes. They cannot run most tests or reach GitHub and the tracker, so put what they need in your notes.
 
-Record each attempt in the [PR template](../.github/pull_request_template.md), including ones that failed or were superseded. Keep the prompts and reports out of public PRs and give a safe reference to each one. A review counts when it covered the whole change and ended in **approved** or **approved-with-observations**. Other reviewers cannot outvote a blocker.
+Record each attempt in the [PR template](../.github/pull_request_template.md), including ones that failed or were superseded. Keep the prompts and reports out of public PRs and give a safe reference to each one. A review counts when it covered the whole change and ended in **approved** or **approved-with-observations**. Other reviewers cannot outvote a blocker. The maintainer can settle one. Quote that decision in the PR.
 
 ## When to repeat a review
 
