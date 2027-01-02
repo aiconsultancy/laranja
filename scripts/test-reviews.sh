@@ -26,6 +26,7 @@ base=$(git rev-parse HEAD)
 commit README.md
 commit docs/guide.md
 accept two
+for line in 1 2; do sed "${line}d" two >body; reject body; done
 commit docs/quality.md
 reject two
 git reset -q --hard "$base"
