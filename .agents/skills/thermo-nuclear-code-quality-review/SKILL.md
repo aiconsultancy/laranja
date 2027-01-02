@@ -1,6 +1,6 @@
 ---
 name: thermo-nuclear-code-quality-review
-description: Run an extremely strict maintainability review for abstraction quality, giant files, and spaghetti-condition growth. Use for a thermo-nuclear code quality review, thermonuclear review, deep code quality audit, or especially harsh maintainability review.
+description: Run an extremely strict maintainability review for dead and unneeded code, abstraction quality, giant files, and spaghetti-condition growth. Use for a thermo-nuclear code quality review, thermonuclear review, deep code quality audit, or especially harsh maintainability review.
 disable-model-invocation: true
 ---
 
@@ -9,6 +9,16 @@ disable-model-invocation: true
 Use this skill for an unusually strict review focused on implementation quality, maintainability, abstraction quality, and codebase health.
 
 Above all, this skill should push the reviewer to be **ambitious** about code structure. Do not merely identify local cleanup opportunities. Actively search for "code judo" moves: restructurings that preserve behavior while making the implementation dramatically simpler, smaller, more direct, and more elegant.
+
+## First, Should This Exist?
+
+Settle this before judging how the code is written. The best improvement is often to delete it.
+
+- **Is the change needed?** Say what a user, or an agent using the product, would lose if it were reverted. If the answer is nothing, say so and stop there. A change that fixes a fault or removes something unneeded has earned its place.
+- **Is any of it dead?** Look for code that nothing reaches in real use, including code this change leaves behind. Code that only tests call is dead. Trace it from a real entry point, because an import does not prove that anything uses it.
+- **Is any of it over-engineered?** Question each option, layer, check, fallback and rule that serves a case nobody has. Ask for the simplest version that does what was requested.
+
+Treat dead, unneeded and over-engineered code as blockers, and ask for it to be deleted.
 
 ## Core Prompt
 
@@ -171,6 +181,7 @@ Prefer a smaller number of high-conviction comments over a long list of cosmetic
 Do not approve merely because behavior seems correct.
 The bar for approval is:
 
+- nothing dead, unneeded or over-engineered
 - no clear structural regression
 - no obvious missed opportunity to make the implementation dramatically simpler when such a path is visible
 - no unjustified file-size explosion

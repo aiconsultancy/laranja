@@ -1,0 +1,28 @@
+---
+name: thermo-nuclear-test-review
+description: Strict review of the tests in a change. Finds tests that should be deleted and faults that no test would catch. Use for a thermo-nuclear test review. Not for speeding up a test suite.
+disable-model-invocation: true
+---
+
+# Thermo-Nuclear Test Review
+
+Judge every test the change adds, edits, removes or makes pointless. Read the code each one runs. A large suite is a cost, and a passing test proves nothing if it could not fail.
+
+For each test, ask which fault in the product would make it fail, and who would meet that fault.
+
+## Ask for these to be deleted
+
+- Tests of other tests, or of fixtures and helpers that only tests use.
+- Tests that check wording in documents, configuration or source code.
+- Tests that repeat another test, or that restate the code they run.
+- Tests of code that only tests use. Ask for that code to go too.
+
+Keep a test that is the only one to catch a fault a user could meet. For a lint rule or a CI gate script, one example that passes and one that fails for each rule is enough. A check that is itself a test needs none.
+
+## Ask for these to be added or fixed
+
+- A fault a user could meet that no test would catch.
+- A test that can no longer reach what it was written to check.
+- A test that depends on timing, order or shared state.
+
+Name the test, the fault and the simplest remedy. Prefer deleting to rewriting, and one test through a real interface to several of its parts.

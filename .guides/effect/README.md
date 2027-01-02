@@ -4,7 +4,7 @@ Start with [the repository rules](../../AGENTS.md) and the installed Effect 4.2.
 
 ## Adding a capability
 
-1. Give the capability a kebab-case directory under `src`. Declare it in [architecture-policy.json](../../tests/architecture-policy.json) with layer `slices`, its directory, required files, public paths and permitted neighbours. Keep `index.ts`, `service.ts`, `schemas.ts` and `errors.ts` at its root and implementation details under `internal/`. Expose the index and, where needed, the service. Check the same rules for type imports and re-exports.
+1. Give the capability a kebab-case directory under `src`. Declare it in [architecture-policy.json](../../tests/architecture-policy.json) with layer `slices`, its directory, required files, public paths and permitted neighbours. Keep `index.ts`, `service.ts`, `schemas.ts` and `errors.ts` at its root and implementation details under `internal/`. Expose the index and, where needed, the service. Check the same rules for type imports and re-exports. Import the capability from the CLI or the gateway in the same PR, or the architecture test fails.
 2. Keep the existing root file list closed. Domain code cannot depend on a host. Put provider bridges in adapters and compose Layers at the host. A new Effect runner needs a specific `hostBridges` path. Share a helper only after three distinct consumers justify it. Review files at 500 lines and keep production files within 1,000 non-blank lines.
 3. Use a `Context.Service` with key `laranja/<slice>/<Name>`. Obtain dependencies in its Layer and expose Effect operations with no remaining requirements. Keep state in a scoped Ref or a durable store. Validate configuration once through Config and ConfigProvider. Treat credentials as redacted values.
 

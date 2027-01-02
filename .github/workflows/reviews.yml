@@ -20,7 +20,7 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
-      - name: Require both reviews for the PR head
+      - name: Require the reviews for the PR head
         run: |
           jq -r '.pull_request.body // ""' "$GITHUB_EVENT_PATH" > "$RUNNER_TEMP/body"
           head_sha=$(jq -er '.pull_request.head.sha' "$GITHUB_EVENT_PATH")

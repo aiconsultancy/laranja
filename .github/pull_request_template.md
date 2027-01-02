@@ -1,6 +1,6 @@
 ## Change
 
-Name the issue or outcome, the affected [architecture boundary](../docs/architecture.md) and what changed. Link the decision and removal condition for any exception.
+Name the issue or outcome, the affected [architecture boundary](../docs/architecture.md) and what changed. Say what a user or agent would lose if this were reverted. Link the decision and removal condition for any exception.
 
 ## Verification
 
@@ -12,23 +12,22 @@ Embed Capn cards and link the fixture captures at full commit SHAs, or write “
 
 ## Risk and independent reviews
 
-Tier and reason, affected services, risk to data and recovery path:
+Affected services, risk to data and recovery path. If it needs [an approver](../AGENTS.md#changes-that-also-need-an-approver), say why:
 
-Target branch and effective policy:
-
-| Base SHA and policy revision | Head SHA | Reviewer alias, role and actual model or person | UTC | Verdict | Evidence reference and disposition |
+| Base SHA | Head SHA | Review and actual model or person | UTC | Verdict | Evidence reference and disposition |
 | --- | --- | --- | --- | --- | --- |
 
-Keep earlier attempts. Record pending requirements, local follow-ups and the covered range. Only Trivial can omit independent reviews. Use safe references and omit private transcripts. For the authorised approver, link the approval made from their own account. A pending required approval blocks merge.
+Keep earlier attempts and add a row for each follow-up. Use safe references and omit private transcripts. For an approver, link the approval made from their own account. A pending required approval blocks merge.
 
 ## Required reviews
 
-Confirm coverage of the final commit using both skills and any recorded delta checks. Replace HEAD_SHA with the full output of `git rev-parse HEAD`. Check each line only after completing that review. Update after checking new commits. Keep original reviewer SHAs above.
+Replace HEAD_SHA with the full output of `git rev-parse HEAD`. Check a line only once that review and any [follow-up](../docs/quality.md#when-to-repeat-a-review) cover this commit. Remove the lines for [reviews this PR does not need](../AGENTS.md#reviews).
 
 - [ ] thermo-nuclear-code-quality-review HEAD_SHA
 - [ ] thermo-nuclear-review HEAD_SHA
+- [ ] thermo-nuclear-test-review HEAD_SHA
 
-For implementation, replace each reference with a distinct safe evidence ID and check only completed reviews. Use approved-with-observations where applicable. Keep actual reviewer SHAs and any delta checks in the table above. Remove inapplicable rows.
+Replace each reference with its own evidence ID. Use approved-with-observations where it applies.
 
 - [ ] defect-review claude-opus-5-6 xhigh HEAD_SHA approved REF_A
 - [ ] defect-review gpt-6.2-sol xhigh HEAD_SHA approved REF_B

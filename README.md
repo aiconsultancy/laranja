@@ -125,7 +125,7 @@ A release stamp would require complete passing evidence for the selected main re
 
 ## Development checks
 
-Use Bun 1.5.0. For an optional local reproduction of CI, run `bun install --frozen-lockfile --ignore-scripts`, then `bun run check`. The [quality guide](docs/quality.md) covers formatting, type checking, Effect diagnostics and tests. Follow the [risk-based review policy](AGENTS.md#risk-based-reviews). Both [Cursor reviews](AGENTS.md#cursor-code-reviews) and `bun run prepr` are mandatory before opening a PR.
+Use Bun 1.5.0. For an optional local reproduction of CI, run `bun install --frozen-lockfile --ignore-scripts`, then `bun run check`. The [quality guide](docs/quality.md) covers formatting, type checking, Effect diagnostics and tests. Complete the [reviews](AGENTS.md#reviews) and pass `bun run prepr` before opening a PR.
 
 For Effect work, `bash scripts/install-effect-skills.sh` installs the three [pinned guidance skills](AGENTS.md#effect-skills) locally.
 

@@ -1,0 +1,7 @@
+interface:
+  display_name: "Defect Review"
+  short_description: "Independent review for defects, run only when asked"
+  default_prompt: "Use $defect-review to review this branch against origin/main."
+
+policy:
+  allow_implicit_invocation: false
