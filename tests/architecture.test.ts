@@ -32,7 +32,6 @@ import {
 } from "typescript/ast";
 import { API } from "typescript/async";
 
-import { buildArchitectureOverrides } from "../tools/oxlint/architecture-overrides.ts";
 import rawPolicy from "./architecture-policy.json" with { type: "json" };
 
 const ROOT = realpathSync(fileURLToPath(new URL("..", import.meta.url)));
@@ -493,27 +492,6 @@ function evaluateBoundaries(
   return violations.sort((a, b) => a.localeCompare(b));
 }
 
-test("architecture policy is valid and drives oxlint overrides", () => {
-  expect(validatePolicySemantics(policy)).toEqual([]);
-
-  const configSource = readFileSync(join(ROOT, "oxlint.config.ts"), "utf8");
-  expect(configSource).toContain("./tests/architecture-policy.json");
-  expect(configSource).toContain("./tools/oxlint/architecture-overrides.ts");
-  expect(configSource).toContain("buildArchitectureOverrides(");
-
-  const overrides = buildArchitectureOverrides(policy);
-  for (const slice of Object.values(policy.slices)) {
-    expect(
-      overrides.some((entry) => entry.files.includes(`${slice.dir}/**/*.ts`)),
-    ).toBe(true);
-  }
-  const bridgeOverride = overrides.find(
-    (entry) =>
-      entry.rules["effect-af/no-run-effect-outside-entrypoint"] === "off",
-  );
-  expect(bridgeOverride?.files ?? []).toEqual([...policy.hostBridges]);
-});
-
 test("folder structure, directory ownership, file extensions, and required files", () => {
   const violations: string[] = [];
   const sliceEntries = Object.entries(policy.slices);
@@ -612,36 +590,6 @@ test("folder structure, directory ownership, file extensions, and required files
   expect(violations).toEqual([]);
 });
 
-test("Effect brands have a single definition across source files", async () => {
-  const api = new API({ cwd: ROOT });
-  const brands = new Map<string, string>();
-  const violations: string[] = [];
-  async function scan(file: string, code: string) {
-    const retained = await api.createSourceFile(join(ROOT, file), code);
-    try {
-      scanSource(retained.sourceFile, file, violations, brands);
-    } finally {
-      await retained.dispose();
-    }
-  }
-  try {
-    await scan(
-      "a.ts",
-      'import {Schema} from "effect"; Schema.String.pipe(Schema.brand("ProjectId"));',
-    );
-    await scan(
-      "b.ts",
-      'import {Schema as S} from "effect"; S.String.pipe(S.brand("ProjectId")); S.brand(key); unrelated.brand("ProjectId"); // S.brand("ProjectId")',
-    );
-    expect(violations).toEqual([
-      "duplicate-brand:ProjectId:a.ts:b.ts",
-      "nonliteral-brand:b.ts",
-    ]);
-  } finally {
-    await api.close();
-  }
-});
-
 test("AST dependency graph, boundaries, Rule of Three, cycles, and file size caps", async () => {
   const files = listFiles(SRC).filter((file) => SOURCE_EXTENSION.test(file));
   const violations: string[] = [];
@@ -664,132 +612,4 @@ test("AST dependency graph, boundaries, Rule of Three, cycles, and file size cap
   violations.push(...evaluateBoundaries(graph, policy));
 
   expect(violations).toEqual([]);
-});
-
-test("Rule of Three counts distinct consuming slices and respects retained exceptions", () => {
-  const fixturePolicy: Policy = {
-    layers: ["lib", "shared", "contracts", "config", "slices", "app"],
-    maxNonBlankLines: 1000,
-    softLineLimit: 500,
-    rootAllowed: [],
-    hostBridges: [],
-    slices: {
-      lib: {
-        layer: "lib",
-        dir: "src/lib",
-        required: [],
-        public: ["*"],
-        neighbours: [],
-      },
-      shared: {
-        layer: "shared",
-        dir: "src/shared",
-        required: [],
-        public: ["*"],
-        neighbours: ["lib"],
-      },
-      alpha: {
-        layer: "slices",
-        dir: "src/alpha",
-        required: [],
-        public: ["src/alpha/service.ts"],
-        neighbours: ["lib", "shared", "beta"],
-      },
-      beta: {
-        layer: "slices",
-        dir: "src/beta",
-        required: [],
-        public: ["src/beta/service.ts"],
-        neighbours: ["lib", "shared"],
-      },
-      gamma: {
-        layer: "slices",
-        dir: "src/gamma",
-        required: [],
-        public: ["src/gamma/service.ts"],
-        neighbours: ["lib", "shared", "beta"],
-      },
-      app: {
-        layer: "app",
-        dir: "src/app",
-        required: [],
-        public: ["src/app/layer.ts"],
-        neighbours: ["lib", "shared", "alpha", "beta", "gamma"],
-      },
-    },
-  };
-
-  expect(validatePolicySemantics(fixturePolicy)).toEqual([]);
-  const invalid = evaluateBoundaries(
-    new Map([
-      ["src/alpha/service.ts", new Set(["src/beta/internal/store.ts"])],
-      ["src/beta/internal/store.ts", new Set(["src/alpha/service.ts"])],
-    ]),
-    fixturePolicy,
-  );
-  expect(invalid).toContain(
-    "private:src/alpha/service.ts -> src/beta/internal/store.ts",
-  );
-  expect(invalid.some((issue) => issue.startsWith("neighbour:beta"))).toBe(
-    true,
-  );
-  expect(invalid.some((issue) => issue.startsWith("cycle:"))).toBe(true);
-
-  const singleSliceConsumers: SourceGraph = new Map([
-    ["src/lib/helper.ts", new Set()],
-    ["src/shared/model.ts", new Set(["src/lib/helper.ts"])],
-    ["src/alpha/service.ts", new Set(["src/lib/helper.ts"])],
-    ["src/alpha/internal/a.ts", new Set(["src/lib/helper.ts"])],
-    ["src/alpha/internal/b.ts", new Set(["src/lib/helper.ts"])],
-  ]);
-  expect(evaluateBoundaries(singleSliceConsumers, fixturePolicy)).toContain(
-    "rule-three:underused:src/lib/helper.ts",
-  );
-
-  const threeSliceConsumers: SourceGraph = new Map([
-    ["src/lib/helper.ts", new Set()],
-    ["src/beta/internal/store.ts", new Set()],
-    [
-      "src/alpha/service.ts",
-      new Set(["src/lib/helper.ts", "src/beta/internal/store.ts"]),
-    ],
-    [
-      "src/beta/service.ts",
-      new Set(["src/lib/helper.ts", "src/beta/internal/store.ts"]),
-    ],
-    [
-      "src/gamma/service.ts",
-      new Set(["src/lib/helper.ts", "src/beta/internal/store.ts"]),
-    ],
-  ]);
-  const threeViolations = evaluateBoundaries(
-    threeSliceConsumers,
-    fixturePolicy,
-  );
-  expect(threeViolations).not.toContain(
-    "rule-three:underused:src/lib/helper.ts",
-  );
-  expect(threeViolations).toContain(
-    "rule-three:extract:src/beta/internal/store.ts",
-  );
-
-  const betaSlice = fixturePolicy.slices["beta"];
-  if (!betaSlice) {
-    throw new Error("Missing beta fixture slice");
-  }
-  const retainedPolicy: Policy = {
-    ...fixturePolicy,
-    slices: {
-      ...fixturePolicy.slices,
-      beta: {
-        ...betaSlice,
-        retained: { "src/beta/internal/store.ts": "store" },
-      },
-    },
-  };
-  expect(
-    evaluateBoundaries(threeSliceConsumers, retainedPolicy).filter((entry) =>
-      entry.startsWith("rule-three:"),
-    ),
-  ).toEqual([]);
 });

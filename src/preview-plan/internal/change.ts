@@ -37,7 +37,7 @@ export const SourceAlias = Schema.Struct({
   ).pipe(Schema.brand("SourceRepositoryId")),
   ref: GitRef,
 });
-export const LegacyImportAlias = Schema.Struct({
+const LegacyImportAlias = Schema.Struct({
   scope: ChangeScope,
   sourceId: Schema.String.check(Schema.isPattern(/^github-[a-f0-9]{24}$/)).pipe(
     Schema.brand("LegacyImportId"),
@@ -82,7 +82,7 @@ export const CandidateSelection = Schema.Struct({
   selectedBy: ChangeActorId,
   reason: note,
 });
-export const ProposalAdoption = Schema.Struct({
+const ProposalAdoption = Schema.Struct({
   previousDigest: proposalDigest,
   adoptedBy: ChangeActorId,
   reason: note,
@@ -162,11 +162,9 @@ export class ChangeError extends Schema.TaggedError<ChangeError>()(
     reason: Schema.Literals([
       "scope",
       "candidate",
-      "proposal",
       "source",
       "stale",
       "generation",
-      "legacy-import",
     ]),
   },
 ) {}
@@ -186,48 +184,9 @@ export function startChange(
   });
 }
 
-/** Record historical public-import provenance after verifying its original receipt. */
-export const linkLegacyImport = Effect.fn("change.linkLegacyImport")(function* (
-  change: Change,
-  alias: typeof LegacyImportAlias.Type,
-) {
-  if (!sameScope(change.scope, alias.scope))
-    return yield* ChangeError.make({ reason: "scope" });
-  const previous = change.legacyImports.find(
-    ({ sourceId }) => sourceId === alias.sourceId,
-  );
-  if (previous?.root === alias.root) return change;
-  if (previous) return yield* ChangeError.make({ reason: "legacy-import" });
-  return {
-    ...change,
-    legacyImports: [...change.legacyImports, alias],
-  } satisfies Change;
-});
-
 export function currentProposal(change: Change) {
   return change.proposals.at(-1) ?? change.proposals[0];
 }
-
-/** The caller verifies amendment authority before applying this decision. */
-export const adoptProposal = Effect.fn("change.adoptProposal")(function* (
-  change: Change,
-  proposal: typeof ProposalRevision.Type,
-  adoption: typeof ProposalAdoption.Type,
-) {
-  const prior = currentProposal(change);
-  if (
-    proposal.proposal.changeId !== change.changeId ||
-    proposal.proposal.version <= prior.proposal.version ||
-    proposal.proposalDigest === prior.proposalDigest
-  )
-    return yield* ChangeError.make({ reason: "proposal" });
-  if (adoption.previousDigest !== prior.proposalDigest)
-    return yield* ChangeError.make({ reason: "stale" });
-  return {
-    ...change,
-    proposals: [...change.proposals, { ...proposal, adoption }],
-  } satisfies Change;
-});
 
 export const addCandidate = Effect.fn("change.addCandidate")(function* (
   change: Change,
@@ -338,10 +297,6 @@ export const recordCandidateEvidence = Effect.fn(
     evidence: [...change.evidence, evidence],
   } satisfies Change;
 });
-
-export function currentCandidateEvidence(change: Change) {
-  return change.evidence.filter(({ pin }) => canReview(change, pin));
-}
 
 /** The caller verifies selection authority. This decision grants no release capability. */
 export const selectCandidate = Effect.fn("change.selectCandidate")(function* (

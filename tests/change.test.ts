@@ -10,18 +10,13 @@ import {
   Change,
   ChangeActorId,
   ChangeScope,
-  LegacyImportAlias,
   ProposalRevision,
   SourceAlias,
-  PreviewReceipt,
   addCandidate,
-  adoptProposal,
   startChange,
-  currentCandidateEvidence,
   currentCandidatePin,
   currentProposal,
   currentSelection,
-  linkLegacyImport,
   recordCandidateEvidence,
   refreshCandidate,
   selectCandidate,
@@ -43,7 +38,7 @@ export type ChangeContract = [
   Has<"SourceConnectionId", typeof SourceAlias.Type.connectionId>,
   Has<"SourceRepositoryId", typeof SourceAlias.Type.repositoryId>,
   Has<"GitRef", typeof SourceAlias.Type.ref>,
-  Has<"LegacyImportId", typeof LegacyImportAlias.Type.sourceId>,
+  Has<"LegacyImportId", (typeof Change.Type.legacyImports)[number]["sourceId"]>,
   Has<
     "ArtifactDigest",
     NonNullable<typeof CandidateEvidence.Type.artifactDigest>
@@ -133,7 +128,6 @@ test("scoped Change and alternatives round-trip with the exact proposal and cand
         second.candidateId,
       ]);
       expect(currentSelection(selected)).toEqual(selection);
-      expect(currentCandidateEvidence(selected)).toHaveLength(1);
       expect(yield* selectCandidate(selected, selection)).toBe(selected);
 
       const other = yield* addCandidate(
@@ -169,77 +163,17 @@ test("scoped Change and alternatives round-trip with the exact proposal and cand
     }),
   ));
 
-test("a proposal amendment invalidates prior evidence and selection without changing the Change ID", () =>
+test("a selection made for one proposal is refused on another", () =>
   Effect.runPromise(
     Effect.gen(function* () {
       const firstProposal = proposal(1, "Visitors see the welcome message");
-      const draft = yield* addCandidate(
-        startChange(scope, firstProposal),
-        alternative,
+      const selection = selectionOf(
+        yield* addCandidate(startChange(scope, firstProposal), alternative),
       );
-      const selection = selectionOf(draft);
-      const evaluated = yield* recordCandidateEvidence(draft, {
-        pin: selection.pin,
-        kind: "technical",
-        detail: "Verified the committed page.",
-        artifactDigest: PreviewReceipt.fields.artifactDigest.make(
-          "b".repeat(64),
-        ),
-      });
-      const selected = yield* selectCandidate(evaluated, selection);
-      const adoption = {
-        previousDigest: firstProposal.proposalDigest,
-        adoptedBy: actor,
-        reason: "Add an explicit localisation outcome.",
-      };
-      const replacement = proposal(
-        2,
-        "Visitors see a localised welcome message",
-      );
-      const amended = yield* adoptProposal(selected, replacement, adoption);
-      expect(amended.changeId).toBe(firstProposal.proposal.changeId);
-      expect(amended.proposals).toEqual([
-        firstProposal,
-        { ...replacement, adoption },
-      ]);
-      const stored = yield* Schema.encodeEffect(Change)(amended);
-      expect(yield* Schema.decodeEffect(Change)(stored)).toEqual(amended);
-      const [original, adopted] = stored.proposals;
-      for (const broken of [
-        {
-          ...adopted,
-          adoption: { ...adoption, previousDigest: "0".repeat(64) },
-        },
-        replacement,
-        { ...adopted, proposal: original.proposal },
-      ])
-        expect(
-          Schema.decodeUnknownOption(Change)({
-            ...stored,
-            proposals: [original, broken],
-          })._tag,
-        ).toBe("None");
-      expect(amended.evidence).toHaveLength(1);
-      expect(amended.selections).toEqual([selection]);
-      expect(currentCandidateEvidence(amended)).toEqual([]);
-      expect(currentSelection(amended)).toBe(null);
-      expect(
-        (yield* Effect.flip(selectCandidate(amended, selection))).reason,
-      ).toBe("stale");
-      expect(
-        (yield* Effect.flip(
-          adoptProposal(amended, proposal(3, "New outcome"), adoption),
-        )).reason,
-      ).toBe("stale");
-
       const reusedVersion = proposal(
         1,
         "Different acceptance on the same version",
       );
-      expect(
-        (yield* Effect.flip(adoptProposal(selected, reusedVersion, adoption)))
-          .reason,
-      ).toBe("proposal");
       const edited = yield* addCandidate(
         startChange(scope, reusedVersion),
         alternative,
@@ -330,39 +264,5 @@ test("refresh compares the connected fork and rejects stale observations and rep
       ).toBe("stale");
       expect(currentSelection(back)).toBe(null);
       expect(back.selections).toEqual([selection]);
-    }),
-  ));
-
-test("legacy public-import IDs are aliases within the recorded scope", () =>
-  Effect.runPromise(
-    Effect.gen(function* () {
-      const draft = startChange(
-        scope,
-        proposal(1, "Visitors see the welcome message"),
-      );
-      const alias = yield* Schema.decodeEffect(LegacyImportAlias)({
-        scope,
-        sourceId: "github-" + "0".repeat(24),
-        root: "services/welcome",
-      });
-      const linked = yield* linkLegacyImport(draft, alias);
-      expect(linked.legacyImports).toEqual([alias]);
-      expect(yield* linkLegacyImport(linked, alias)).toBe(linked);
-      expect(
-        (yield* Effect.flip(
-          linkLegacyImport(linked, {
-            ...alias,
-            root: LegacyImportAlias.fields.root.make("."),
-          }),
-        )).reason,
-      ).toBe("legacy-import");
-      expect(
-        (yield* Effect.flip(
-          linkLegacyImport(draft, { ...alias, scope: otherScope }),
-        )).reason,
-      ).toBe("scope");
-      expect(linked.changeId).toBe(draft.changeId);
-      expect(linked.candidates).toEqual([]);
-      expect(currentSelection(linked)).toBe(null);
     }),
   ));
