@@ -404,6 +404,19 @@ function findCycles(graph: SourceGraph): string[][] {
   return cycles;
 }
 
+// A file that only tests import still looks used to lint and coverage.
+function findUnused(
+  graph: SourceGraph,
+  entryPoints: readonly string[],
+): string[] {
+  const used = new Set(entryPoints);
+  // A Set also visits the members added while it is being iterated.
+  for (const file of used) {
+    for (const target of graph.get(file) ?? []) used.add(target);
+  }
+  return [...graph.keys()].filter((file) => !used.has(file));
+}
+
 function evaluateBoundaries(
   graph: SourceGraph,
   activePolicy: Policy,
@@ -488,6 +501,9 @@ function evaluateBoundaries(
 
   for (const cycle of findCycles(graph)) {
     violations.push(`cycle:${cycle.join(" -> ")}`);
+  }
+  for (const file of findUnused(graph, activePolicy.hostBridges)) {
+    violations.push(`unused:${file}`);
   }
 
   return violations.sort((a, b) => a.localeCompare(b));

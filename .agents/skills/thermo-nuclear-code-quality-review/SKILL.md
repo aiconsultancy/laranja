@@ -1,6 +1,6 @@
 ---
 name: thermo-nuclear-code-quality-review
-description: Run an extremely strict maintainability review for abstraction quality, giant files, and spaghetti-condition growth. Use for a thermo-nuclear code quality review, thermonuclear review, deep code quality audit, or especially harsh maintainability review.
+description: Run an extremely strict maintainability review for dead and unneeded code, abstraction quality, giant files, and spaghetti-condition growth. Use for a thermo-nuclear code quality review, thermonuclear review, deep code quality audit, or especially harsh maintainability review.
 disable-model-invocation: true
 ---
 
@@ -10,6 +10,16 @@ Use this skill for an unusually strict review focused on implementation quality,
 
 Above all, this skill should push the reviewer to be **ambitious** about code structure. Do not merely identify local cleanup opportunities. Actively search for "code judo" moves: restructurings that preserve behavior while making the implementation dramatically simpler, smaller, more direct, and more elegant.
 
+## First, Should This Exist?
+
+Settle this before judging how the code is written. The best improvement is often to delete it.
+
+- **Is the change needed?** Say what the people and agents who use or maintain the product would lose if it were reverted. If the answer is nothing, say so and stop there. A change that fixes a fault, removes something unneeded or makes the code simpler has earned its place.
+- **Is any of it dead?** Look for code that nothing reaches in real use, including code this change leaves behind. Product code that only tests call is dead. Helpers that useful tests need are not. Trace it from a real entry point, because an import does not prove that anything uses it.
+- **Is any of it over-engineered?** Question each option, layer, check, fallback and rule that serves a case nobody has. Ask for the simplest version that does what was requested.
+
+Treat dead, unneeded and over-engineered code as blockers, and ask for it to be deleted.
+
 ## Core Prompt
 
 Start from this baseline:
@@ -17,7 +27,7 @@ Start from this baseline:
 > Perform a deep code quality audit of the current branch's changes.
 > Rethink how to structure / implement the changes to meaningfully improve code quality without impacting behavior.
 > Work to improve abstractions, modularity, reduce Spaghetti code, improve succinctness and legibility.
-> Be ambitious, if there is a clear path to improving the implementation that involves restructuring some of the codebase, go for it.
+> Be ambitious, if there is a clear path to improving the implementation that involves restructuring some of the codebase, propose it.
 > Be extremely thorough and rigorous. Measure twice, cut once.
 
 ## Non-Negotiable Additional Standards
@@ -155,13 +165,14 @@ Good phrases:
 
 Prioritize findings in this order:
 
-1. Structural code-quality regressions
-2. Missed opportunities for dramatic simplification / code-judo restructuring
-3. Spaghetti / branching complexity increases
-4. Boundary / abstraction / type-contract problems that make the code harder to reason about
-5. File-size and decomposition concerns
-6. Modularity and abstraction issues
-7. Legibility and maintainability concerns
+1. Dead, unneeded or over-engineered code
+2. Structural code-quality regressions
+3. Missed opportunities for dramatic simplification / code-judo restructuring
+4. Spaghetti / branching complexity increases
+5. Boundary / abstraction / type-contract problems that make the code harder to reason about
+6. File-size and decomposition concerns
+7. Modularity and abstraction issues
+8. Legibility and maintainability concerns
 
 Do not flood the review with low-value nits if there are larger structural issues.
 Prefer a smaller number of high-conviction comments over a long list of cosmetic notes.
@@ -171,6 +182,7 @@ Prefer a smaller number of high-conviction comments over a long list of cosmetic
 Do not approve merely because behavior seems correct.
 The bar for approval is:
 
+- nothing dead, unneeded or over-engineered
 - no clear structural regression
 - no obvious missed opportunity to make the implementation dramatically simpler when such a path is visible
 - no unjustified file-size explosion

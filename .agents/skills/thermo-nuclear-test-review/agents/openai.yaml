@@ -1,0 +1,7 @@
+interface:
+  display_name: "Thermo-Nuclear Test Review"
+  short_description: "Find tests to delete and faults no test catches"
+  default_prompt: "Use $thermo-nuclear-test-review to review the tests in this branch against origin/main."
+
+policy:
+  allow_implicit_invocation: false
