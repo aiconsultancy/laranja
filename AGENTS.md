@@ -47,20 +47,24 @@ Every PR that changes code gets five reviews before it opens. Each one finds fau
 | Dead, unneeded or over-engineered code | [`thermo-nuclear-code-quality-review`](.agents/skills/thermo-nuclear-code-quality-review/SKILL.md) |
 | Tests to delete, and faults no test catches | [`thermo-nuclear-test-review`](.agents/skills/thermo-nuclear-test-review/SKILL.md) |
 
-A PR that changes only `README.md` or Markdown under `docs/` needs just the security and code quality reviews. Changing the review rules in `docs/quality.md` still needs all five.
+A PR that changes only `README.md` or Markdown under `docs/` needs just the security and code quality reviews. Any change to `docs/quality.md` still needs all five.
 
 - **Independent.** Start a new session for each review. Give it the skill, the change and the request in the requester's own words. Leave out your conversation, your opinion and the other reviews. A reviewer can be the same model as the author and follows this file like any other agent. Whoever wrote or directed the change does not review it.
 - **Read-only.** A reviewer can read whatever you can. It cannot edit, push, post or merge. The [quality guide](docs/quality.md#run-a-review) has the commands.
 - **Two rounds.** Fix the blockers, then have new sessions check the fixes. If they still find blockers, stop patching and rethink the design.
 
-The skills on the target branch apply, so a PR cannot change its own review. The thermo-nuclear skills come from [Cursor’s Thermos plugin](https://github.com/cursor/plugins/tree/dc415439eebed0cd8fddb11e896dee43bce9d8b0/thermos) under the MIT notices beside them. We added the questions about unneeded code and wrote the defect and test reviews. Make changes in [AICD’s skills marketplace](https://github.com/aiconsultancy/skills-marketplace/tree/main/plugins/thermo-nuclear-reviews) first, then copy them here.
+The review rules, approval rules and skills on the target branch apply, so a PR cannot relax its own. The thermo-nuclear skills come from [Cursor’s Thermos plugin](https://github.com/cursor/plugins/tree/dc415439eebed0cd8fddb11e896dee43bce9d8b0/thermos) under the MIT notices beside them. We added the questions about unneeded code and wrote the defect and test reviews. Make changes in [AICD’s skills marketplace](https://github.com/aiconsultancy/skills-marketplace/tree/main/plugins/thermo-nuclear-reviews) first, then copy them here.
 
 ### Changes that also need an approver
 
-- **High.** A shared runtime library, an API contract or a reversible migration.
-- **Critical.** Identity, tenant boundaries, irreversible data changes, production control, required checks, merge authority or weaker review rules, even in a Markdown file.
+Get an approver as well when a change affects any of these, even in a Markdown file:
 
-Judge the effect on services, data, callers and recovery, not the size of the diff. If you are unsure, treat it as High.
+- identity, permissions or tenant boundaries
+- production control, merge authority, required checks or review rules
+- a migration, or data that could not be recovered
+- a shared runtime library or an API contract
+
+Judge the effect on services, data, callers and recovery, not the size of the diff. If you are unsure, get one.
 
 The approver is a person or an agent whose approval rights were granted outside the PR. They did not write, direct or review the change, and its author did not start or instruct them. Asking them to look is fine, and so is having asked for the outcome. They check the final commit and that no blocker is open, then approve from their own account before merge. A line the author adds to the PR does not count. People and agents follow the same rules.
 

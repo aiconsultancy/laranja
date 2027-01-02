@@ -15,7 +15,7 @@ Above all, this skill should push the reviewer to be **ambitious** about code st
 Settle this before judging how the code is written. The best improvement is often to delete it.
 
 - **Is the change needed?** Say what a user, or an agent using the product, would lose if it were reverted. If the answer is nothing, say so and stop there. A change that fixes a fault or removes something unneeded has earned its place.
-- **Is any of it dead?** Look for code that nothing reaches in real use, including code this change leaves behind. Code that only tests call is dead. Trace it from a real entry point, because an import does not prove that anything uses it.
+- **Is any of it dead?** Look for code that nothing reaches in real use, including code this change leaves behind. Product code that only tests call is dead. Helpers that useful tests need are not. Trace it from a real entry point, because an import does not prove that anything uses it.
 - **Is any of it over-engineered?** Question each option, layer, check, fallback and rule that serves a case nobody has. Ask for the simplest version that does what was requested.
 
 Treat dead, unneeded and over-engineered code as blockers, and ask for it to be deleted.

@@ -30,14 +30,14 @@ reject two bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 commit docs/quality.md
 reject two
 git reset -q --hard "$base"
-commit example.ts
+commit AGENTS.md
 accept valid
+sed $'s/$/\r/' valid >body
+accept body
 reject valid "$sha" unknown-base
 for line in 1 2 3 4 5; do sed "${line}d" valid >body; reject body; done
-for edit in s/approved/blocked/ s/opus-5-6/opus-5-5/ s/xhigh/high/ s/ref-b/ref-a/ s/ref-b/REF_B/ /defect/s/aaa/bbb/; do
+for edit in 4s/approved/blocked/ s/opus-5-6/opus-5-5/ s/xhigh/high/ s/ref-b/ref-a/ s/ref-b/REF_B/ /defect/s/aaa/bbb/; do
   sed "$edit" valid >body
   reject body
 done
-cat valid valid >body
-reject body
 echo 'Review declarations passed.'

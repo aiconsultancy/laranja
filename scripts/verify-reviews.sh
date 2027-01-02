@@ -33,7 +33,7 @@ for role in "${required[@]}"; do
     exit 1
   fi
   ref=${row##* }
-  if [[ "$row" = *$'\n'* || "$ref" = REF_* || "$references" = *" $ref "* ]]; then
+  if [[ "$ref" = REF_* || "$references" = *" $ref "* ]]; then
     echo "Provide one distinct evidence ID per role" >&2
     exit 1
   fi

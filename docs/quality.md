@@ -47,15 +47,14 @@ Both required checks remain on protected main. GitHub tests the proposed merge o
 
 ## Run a review
 
-[AGENTS.md](../AGENTS.md#reviews) says which reviews a change needs. Commit the change first. Save the request, in the requester's own words, in `$REQUEST`. Then build the prompt for the skill named in `$SKILL`:
+[AGENTS.md](../AGENTS.md#reviews) says which reviews a change needs. Commit the change first. Save the request, in the requester's own words, in `$REQUEST`. Then build the prompt for the skill named in `$SKILL`. Stop if any part of it fails:
 
 ```sh
-git fetch origin
-{
-  git show "origin/main:.agents/skills/$SKILL/SKILL.md"
-  printf '\nThe request:\n\n'
-  cat "$REQUEST"
-  printf '\nFinish with approved, approved-with-observations or changes-requested.\nThe change is this branch against origin/main:\n\n'
+git fetch origin && {
+  git show "origin/main:.agents/skills/$SKILL/SKILL.md" &&
+  printf '\nThe request:\n\n' &&
+  cat "$REQUEST" &&
+  printf '\nFinish with approved, approved-with-observations or changes-requested.\nThe change is this branch against origin/main:\n\n' &&
   git diff origin/main...HEAD
 } > "$PROMPT"
 ```
@@ -63,14 +62,14 @@ git fetch origin
 Run it from the repository root, in a new session each time. One defect review uses Opus and the other uses Sol. Use either model for the thermo-nuclear reviews.
 
 ```sh
-claude -p --model claude-opus-5-6 --effort xhigh \
-  --strict-mcp-config --tools "Read,Grep,Glob" < "$PROMPT"
+claude -p --model claude-opus-5-6 --effort xhigh --strict-mcp-config \
+  --tools "Read,Grep,Glob" --allowedTools "Read,Grep,Glob" < "$PROMPT"
 
 codex exec --model gpt-6.2-sol -c 'model_reasoning_effort="xhigh"' \
   --sandbox read-only --ignore-user-config --disable apps --disable plugins - < "$PROMPT"
 ```
 
-Both load the repository instructions as usual and can read files but not change them. The other options turn off connected services, where a reviewer could post or merge.
+Both load the repository instructions as usual and can read any file you can, but not change one. The other options turn off connected services, where a reviewer could post or merge. Opus has no shell, because your own saved permissions could let it push. Neither can reach GitHub or the tracker, so add any discussion the reviewer needs to the prompt.
 
 Record each attempt in the [PR template](../.github/pull_request_template.md), including ones that failed or were superseded. Keep the prompts and reports out of public PRs and give a safe reference to each one. A review counts when it covered the whole change and ended in **approved** or **approved-with-observations**. Other reviewers cannot outvote a blocker.
 
@@ -88,7 +87,7 @@ Use these references to guide implementation and review. Prefer a focused compil
 
 - [Contracts](https://ratstack.sh/lore/one-capability-every-surface) and [next actions](https://ratstack.sh/lore/hateoas). Define each operation’s inputs, results, errors and approval metadata in Effect Schema. Separate contracts from handlers. Exercise the same success, refusal and allowed actions through every supported interface. Check permission again when executing.
 - [Infrastructure](https://ratstack.sh/lore/infrastructure-as-effects) and [removable components](https://ratstack.sh/README.md). Keep provider bindings in adapters and Effect Layers. Check that removing an optional provider leaves the core usable. Removing a required binding should fail validation before deployment.
-- [The fence](https://ratstack.sh/systems/fence). Give each new enforcement rule at least one permitted and one rejected example under the actual tool. Exercise duplicate work, missing evidence and privilege boundaries where appropriate. Keep checks scoped to their inputs.
+- [The fence](https://ratstack.sh/systems/fence). Give each new lint rule or gate script at least one permitted and one rejected example under the actual tool. A check that is itself a test needs none. Exercise duplicate work, missing evidence and privilege boundaries where appropriate. Keep checks scoped to their inputs.
 - [Durability](https://ratstack.sh/systems/durability) and [deployment incidents](https://ratstack.sh/lore/shitrat-war-stories). Test interruption, replay and lost observations. A network failure at the observer cannot prove the workload failed. Check response status and decode the result before declaring success.
 
 ## Before opening any pull request

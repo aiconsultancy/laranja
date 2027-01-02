@@ -15,9 +15,9 @@ For each test, ask which fault in the product would make it fail, and who would 
 - Tests of other tests, or of fixtures and helpers that only tests use.
 - Tests that check wording in documents, configuration or source code.
 - Tests that repeat another test, or that restate the code they run.
-- Tests of code that only tests use. Ask for that code to go too.
+- Tests of product code that only tests use. Ask for that code to go too.
 
-Keep a test that is the only one to catch a fault a user could meet. For a lint rule or a CI gate script, one example that passes and one that fails for each rule is enough. A check that is itself a test needs none.
+Keep a test that is the only one to catch a fault a user could meet. For a lint rule or a CI gate script, one example that passes and one that fails for each rule is usually enough. A check that is itself a test needs none.
 
 ## Ask for these to be added or fixed
 

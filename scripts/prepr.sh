@@ -11,4 +11,4 @@ git diff --check "${BASE_REF:-origin/main}...HEAD"
   echo "The reviewed tree changed. Review the final commit again." >&2
   exit 1
 }
-echo "Preflight passed. Both review declarations match $head_sha."
+echo "Preflight passed. The review declarations match $head_sha."
