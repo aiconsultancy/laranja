@@ -37,7 +37,7 @@ Follow [PR and issue evidence](docs/evidence.md). Capture a synthetic baseline b
 
 ## Reviews
 
-Every PR that changes code gets five reviews before it opens. Each one finds faults the others miss.
+Every PR gets five reviews before it opens. Each one finds faults the others miss.
 
 | Review | Skill |
 | --- | --- |
@@ -47,7 +47,7 @@ Every PR that changes code gets five reviews before it opens. Each one finds fau
 | Dead, unneeded or over-engineered code | [`thermo-nuclear-code-quality-review`](.agents/skills/thermo-nuclear-code-quality-review/SKILL.md) |
 | Tests to delete, and faults no test catches | [`thermo-nuclear-test-review`](.agents/skills/thermo-nuclear-test-review/SKILL.md) |
 
-A PR that changes only `README.md` or Markdown under `docs/` needs just the security and code quality reviews, unless it also [needs an approver](#changes-that-also-need-an-approver). Any change to `docs/quality.md` still needs all five.
+The exception is a PR that changes only `README.md` or Markdown under `docs/`. It needs just the security and code quality reviews, unless it also [needs an approver](#changes-that-also-need-an-approver). Any change to `docs/quality.md` still needs all five.
 
 - **Independent.** Start a new session for each review. Give it the skill, the change and the request in the requester's own words. Leave out your conversation, your opinion and the other reviews. A reviewer can be the same model as the author and follows this file like any other agent. Whoever wrote or directed the change does not review it.
 - **Read-only.** A reviewer can read any file you can. It cannot edit, push, post or merge. The [quality guide](docs/quality.md#run-a-review) has the commands.
