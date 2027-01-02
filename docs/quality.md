@@ -62,7 +62,7 @@ git fetch origin && {
 Run it from the repository root, in a new session each time. One defect review uses Opus and the other uses Sol. Use either model for the thermo-nuclear reviews.
 
 ```sh
-claude -p --model claude-opus-5-6 --effort xhigh \
+CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 claude -p --model claude-opus-5-6 --effort xhigh \
   --setting-sources "" --strict-mcp-config \
   --tools "Read,Grep,Glob,Bash" --allowedTools "Read,Grep,Glob" < "$PROMPT"
 
@@ -71,7 +71,7 @@ codex exec --model gpt-6.2-sol -c 'model_reasoning_effort="xhigh"' \
   --disable apps --disable plugins - < "$PROMPT"
 ```
 
-Both can read any file you can, and the Git history, but cannot change anything. They skip saved permissions, hooks and connected services, any of which could let a reviewer push or post. They cannot run most tests, so add the results of your checks to the prompt, with any GitHub or tracker discussion they need.
+Both can read any file you can, and the Git history, but cannot change anything. They skip saved permissions, hooks and connected services, any of which could let a reviewer push or post. Opus also skips saved memory, which could hold the author's notes. They cannot run most tests, so add the results of your checks to the prompt, with any GitHub or tracker discussion they need. Leave out other reviewers' findings.
 
 Record each attempt in the [PR template](../.github/pull_request_template.md), including ones that failed or were superseded. Keep the prompts and reports out of public PRs and give a safe reference to each one. A review counts when it covered the whole change and ended in **approved** or **approved-with-observations**. Other reviewers cannot outvote a blocker.
 

@@ -6,7 +6,7 @@ body=${1:?Usage: bun run prepr /path/to/pr-body.md}
 head_sha=$(git rev-parse HEAD)
 base=$(git merge-base "${BASE_REF:-origin/main}" HEAD)
 # Apply the target branch's rules, as GitHub does.
-git show "$base:scripts/verify-reviews.sh" | bash -s -- "$head_sha" "$body" "$base" HEAD
+git show "${BASE_REF:-origin/main}:scripts/verify-reviews.sh" | bash -s -- "$head_sha" "$body" "$base" HEAD
 git diff --check "${BASE_REF:-origin/main}...HEAD"
 [[ "$(git rev-parse HEAD)" == "$head_sha" && -z "$(git status --porcelain)" ]] || {
   echo "The reviewed tree changed. Review the final commit again." >&2
