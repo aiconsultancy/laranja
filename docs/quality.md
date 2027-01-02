@@ -54,7 +54,7 @@ git fetch origin && {
   git show "origin/main:.agents/skills/$SKILL/SKILL.md" &&
   printf '\nThe request:\n\n' &&
   cat "$REQUEST" &&
-  printf '\nFinish with approved, approved-with-observations or changes-requested.\nThe change is this branch against origin/main:\n\n' &&
+  printf '\nFollow AGENTS.md. Finish with approved, approved-with-observations or changes-requested.\nThe change is this branch against origin/main:\n\n' &&
   git diff origin/main...HEAD
 } > "$PROMPT"
 ```
@@ -62,14 +62,16 @@ git fetch origin && {
 Run it from the repository root, in a new session each time. One defect review uses Opus and the other uses Sol. Use either model for the thermo-nuclear reviews.
 
 ```sh
-claude -p --model claude-opus-5-6 --effort xhigh --strict-mcp-config \
-  --tools "Read,Grep,Glob" --allowedTools "Read,Grep,Glob" < "$PROMPT"
+claude -p --model claude-opus-5-6 --effort xhigh \
+  --setting-sources project --strict-mcp-config \
+  --tools "Read,Grep,Glob,Bash" --allowedTools "Read,Grep,Glob" < "$PROMPT"
 
 codex exec --model gpt-6.2-sol -c 'model_reasoning_effort="xhigh"' \
-  --sandbox read-only --ignore-user-config --disable apps --disable plugins - < "$PROMPT"
+  --sandbox read-only --ignore-user-config --ignore-rules \
+  --disable apps --disable plugins - < "$PROMPT"
 ```
 
-Both load the repository instructions as usual and can read any file you can, but not change one. The other options turn off connected services, where a reviewer could post or merge. Opus has no shell, because your own saved permissions could let it push. Neither can reach GitHub or the tracker, so add any discussion the reviewer needs to the prompt.
+Both can read any file you can, and the Git history, but cannot change anything. They skip your personal settings and connected services, where a saved approval or a hook could let a reviewer push or post. Add any GitHub or tracker discussion they need to the prompt.
 
 Record each attempt in the [PR template](../.github/pull_request_template.md), including ones that failed or were superseded. Keep the prompts and reports out of public PRs and give a safe reference to each one. A review counts when it covered the whole change and ended in **approved** or **approved-with-observations**. Other reviewers cannot outvote a blocker.
 

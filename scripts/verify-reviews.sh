@@ -15,7 +15,7 @@ declared() {
 declared thermo-nuclear-code-quality-review
 declared thermo-nuclear-review
 
-# Compare the actual candidate, never a self-selected risk label.
+# Decide from the files that changed, not from what the PR says.
 base=${3:?Provide the trusted base}
 candidate=${4:?Provide the candidate}
 changed=$(git diff --name-only --no-renames "$base" "$candidate" -- . ':(exclude,glob)docs/**/*.md' ':(exclude)README.md')
@@ -33,7 +33,7 @@ for role in "${required[@]}"; do
     exit 1
   fi
   ref=${row##* }
-  if [[ "$ref" = REF_* || "$references" = *" $ref "* ]]; then
+  if [[ "$row" = *$'\n'* || "$ref" = REF_* || "$references" = *" $ref "* ]]; then
     echo "Provide one distinct evidence ID per role" >&2
     exit 1
   fi
