@@ -12,7 +12,7 @@ Read anything that helps, including code the change does not touch. Change nothi
 
 ## Look for
 
-- **The wrong result.** Compare the change with the request. Say what is missing and what nobody asked for.
+- **The wrong result.** Compare the change with the request: the one in your prompt, or else the issue or pull request behind the change. Say what is missing and what nobody asked for, or that you found no request.
 - **Faults.** Follow each changed path from where it is called to where it ends. Try failure part way through, retries, two callers at once, and empty, late or hostile input.
 - **Lost or exposed data, and missing permission checks.**
 - **Breakage elsewhere.** Check the callers, stored data, setup, documentation and recovery steps that relied on the old behaviour.
